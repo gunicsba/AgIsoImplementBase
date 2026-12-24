@@ -32,12 +32,12 @@ public:
 
 	// Virtual Terminal
 	void on_start(agiso::ImplementRuntime &runtimeToUse) override;
-	agiso::ObjectPool object_pool() const override;
+	agiso::ObjectPool object_pool(const std::string &language) const override;
 	void on_vt_connected() override;
 	void on_vt_event(const agiso::VtEvent &event) override;
 
 	// Task Controller
-	bool extend_ddop(isobus::DeviceDescriptorObjectPool &pool) const override;
+	bool extend_ddop(isobus::DeviceDescriptorObjectPool &pool, const std::string &language) const override;
 	bool tc_read(std::uint16_t element, std::uint16_t ddi, std::int32_t &value) override;
 	bool tc_write(std::uint16_t element, std::uint16_t ddi, std::int32_t value) override;
 

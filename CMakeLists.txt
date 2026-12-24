@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(AgIsoImplementBase CXX)
+project(AgIsoImplementBase VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -21,15 +21,22 @@ add_library(AgIsoImplementBase STATIC src/implement_runtime.cpp src/device_descr
 target_include_directories(AgIsoImplementBase PUBLIC include)
 target_link_libraries(AgIsoImplementBase PUBLIC isobus::Isobus isobus::HardwareIntegration isobus::Utility Threads::Threads)
 
+# An ECU often builds without RTTI, so check that the base does not need it. Not linked to anything
+add_library(NoRtti OBJECT src/implement_runtime.cpp src/device_description.cpp)
+target_include_directories(NoRtti PRIVATE include)
+target_link_libraries(NoRtti PRIVATE isobus::Isobus isobus::HardwareIntegration isobus::Utility)
+target_compile_options(NoRtti PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/GR-,-fno-rtti>)
+
 add_executable(TemplateMachine template/main_pc.cpp template/machine.cpp)
 target_link_libraries(TemplateMachine PRIVATE AgIsoImplementBase)
 
 enable_testing()
 add_executable(ImplementTests tests/implement_tests.cpp template/machine.cpp)
-target_include_directories(ImplementTests PRIVATE template)
+target_include_directories(ImplementTests PRIVATE template src)
 target_link_libraries(ImplementTests PRIVATE AgIsoImplementBase)
 # Each test is a process of its own with its own virtual bus, so they can run side by side: ctest -j 8
-foreach(test contract diagnostics faults vt_loss stop_button tractor_loss sections tc_values tc_sections tc_geometry)
+foreach(test contract diagnostics faults vt_loss stop_button tractor_loss sections tc_values tc_sections tc_geometry
+             distance service screen languages auxiliary documentation agopengps description)
   add_test(NAME ${test} COMMAND ImplementTests ${test})
   set_tests_properties(${test} PROPERTIES TIMEOUT 60)
 endforeach()

@@ -13,6 +13,8 @@
 #include "isobus/utility/system_timing.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 
 using namespace isobus;
 
@@ -25,8 +27,17 @@ namespace agiso
 		constexpr std::size_t SECTIONS_PER_GROUP = 16; // in one condensed work state, two bits each
 		constexpr std::uint16_t ACTUAL_SECTIONS = static_cast<std::uint16_t>(DataDescriptionIndex::ActualCondensedWorkState1_16);
 		constexpr std::uint16_t SETPOINT_SECTIONS = static_cast<std::uint16_t>(DataDescriptionIndex::SetpointCondensedWorkState1_16);
+		constexpr std::uint32_t SPEED_TIMEOUT_MS = 300; // they come every 100 ms
 		constexpr std::uint32_t MAX_VALID_SPEED = 0xFAFF; // above it: error or not available
 		constexpr float MM_PER_S_TO_KMH = 0.0036f;
+		constexpr std::uint32_t DISTANCE_MODULUS = 0xFB000000; // ISO 11783-7: goes on from 0 after 4 211 081 215 mm
+		constexpr double MAX_DISTANCE_STEP_M = 50.0; // more than this at once is a restarted counter, not a distance
+		constexpr std::uint32_t SERVICE_HOLD_MS = 300; // ISO 11783-6, H.2 and J.7.9: a held key counts as released after it
+		constexpr float SERVICE_MAX_SPEED_KMH = 0.5f; // a standing machine can still report a little
+		constexpr std::uint32_t AUX_REPEAT_MS = 1500; // the state comes once per second, ISO 11783-6, J.7.9
+		constexpr std::uint16_t MAX_AUX_ACTIVATIONS = 20; // more at once is a restarted counter
+		constexpr std::uint32_t LANGUAGE_WAIT_MS = 3000; // for the answer of a VT that is there
+		constexpr std::uint32_t NO_VT_WAIT_MS = 10000; // for a VT at all, then the TC gets the first language
 		constexpr std::uint32_t TRACTOR_TIMEOUT_MS = 1500; // the speed comes every 100 ms, a few lost ones must not stop the machine
 
 		std::uint16_t number(DataDescriptionIndex ddi)
@@ -53,7 +64,89 @@ namespace agiso
 			name.set_identity_number(identity.identityNumber.value());
 			return name;
 		}
+
+		Direction direction(std::uint8_t value)
+		{
+			return (1 == value) ? Direction::Forward : ((0 == value) ? Direction::Reverse : Direction::Unknown); // 2: error, 3: not available
+		}
+
+		constexpr std::array<CANLibParameterGroupNumber, 3> SPEED_MESSAGES = { CANLibParameterGroupNumber::MachineSelectedSpeed,
+			                                                                      CANLibParameterGroupNumber::GroundBasedSpeedAndDistance,
+			                                                                      CANLibParameterGroupNumber::WheelBasedSpeedAndDistance };
+
+		bool is_boolean(AuxType type)
+		{
+			switch (type)
+			{
+				case AuxType::BooleanLatching:
+				case AuxType::BooleanMomentary:
+				case AuxType::DualBooleanLatching:
+				case AuxType::DualBooleanMomentary:
+				case AuxType::DualBooleanLatchingUpOnly:
+				case AuxType::DualBooleanLatchingDownpOnly:
+					return true;
+				default:
+					return false;
+			}
+		}
 	}
+
+	/// The callbacks of the VT client get the client only, this one knows its runtime
+	class ImplementRuntime::VtClient : public VirtualTerminalClient
+	{
+	public:
+		VtClient(std::shared_ptr<PartneredControlFunction> partner, std::shared_ptr<InternalControlFunction> source, ImplementRuntime &ownerToUse) :
+		  VirtualTerminalClient(partner, source), owner(ownerToUse) {}
+
+		static bool read_pool(std::uint32_t, std::uint32_t offset, std::uint32_t count, std::uint8_t *buffer, void *parent)
+		{
+			const auto &client = *static_cast<VtClient *>(static_cast<VirtualTerminalClient *>(parent));
+			return client.owner.implement.read_object_pool(client, client.owner.languages[client.owner.languageIndex], offset, count, buffer);
+		}
+
+		static std::vector<AssignedAuxiliaryFunction> load_aux(std::uint64_t name, std::uint16_t model, void *context)
+		{
+			auto &owner = *static_cast<ImplementRuntime *>(context);
+			std::vector<AssignedAuxiliaryFunction> result;
+			Mutex &mutex = owner.eventsMutex;
+			LOCK_GUARD(Mutex, mutex);
+			for (const AuxDevice &device : owner.auxDevices)
+			{
+				if ((name == device.name) && (model == device.model))
+				{
+					for (const auto &a : device.assignments)
+					{
+						result.emplace_back(a.functionId, a.inputId, a.type);
+					}
+				}
+			}
+			return result;
+		}
+
+		static void store_aux(std::uint64_t name, std::uint16_t model, const std::vector<AssignedAuxiliaryFunction> &functions, void *context)
+		{
+			auto &owner = *static_cast<ImplementRuntime *>(context);
+			AuxDevice stored;
+			stored.name = name;
+			stored.model = model;
+			for (const auto &f : functions)
+			{
+				stored.assignments.push_back({ f.functionObjectID, f.inputObjectID, f.functionType });
+			}
+			Mutex &mutex = owner.eventsMutex;
+			LOCK_GUARD(Mutex, mutex);
+			owner.auxInputs.clear(); // another input may have the same id
+			auto &devices = owner.auxDevices;
+			devices.erase(std::remove_if(devices.begin(), devices.end(), [&](const AuxDevice &d) { return (name == d.name) && (model == d.model); }), devices.end());
+			if (!stored.assignments.empty())
+			{
+				devices.push_back(stored);
+			}
+			owner.auxChanged = true;
+		}
+
+		ImplementRuntime &owner;
+	};
 
 	ImplementRuntime::ImplementRuntime(Implement &implementToRun) :
 	  implement(implementToRun)
@@ -91,12 +184,34 @@ namespace agiso
 		require(!identity.productBrand.empty(), "Identity::productBrand");
 		require(!identity.productModel.empty(), "Identity::productModel");
 
+		const std::vector<std::string> languages = implement.languages();
+		require(!languages.empty(), "languages(), at least one");
+		for (const std::string &language : languages)
+		{
+			require((2 == language.size()) && std::all_of(language.begin(), language.end(), [](char c) { return (c >= 'a') && (c <= 'z'); }), "languages(), two lower case letters each");
+		}
+		if (!missing.empty())
+		{
+			return missing; // the rest needs the languages
+		}
+
 		const Capabilities capabilities = implement.capabilities();
 		if (capabilities.virtualTerminal)
 		{
-			const ObjectPool pool = implement.object_pool();
-			require((nullptr != pool.data) && (0 != pool.size), "object_pool(), because of Capabilities::virtualTerminal");
-			require(!pool.version.empty() && (pool.version.size() <= 7), "ObjectPool::version, 1 to 7 characters");
+			std::vector<std::string> versions;
+			for (const std::string &language : languages)
+			{
+				const ObjectPool pool = implement.object_pool(language);
+				require(((nullptr != pool.data) || pool.ownScaling) && (0 != pool.size), "object_pool(), because of Capabilities::virtualTerminal");
+				require(!pool.version.empty() && (pool.version.size() <= 7), "ObjectPool::version, 1 to 7 characters");
+				require(versions.end() == std::find(versions.begin(), versions.end(), pool.version), "ObjectPool::version, another one for each language");
+				versions.push_back(pool.version);
+			}
+		}
+		require(capabilities.auxFunctions.empty() || capabilities.virtualTerminal, "Capabilities::virtualTerminal, because of auxFunctions");
+		if (capabilities.documentationOnly)
+		{
+			require(!implement.geometry().sectionControl && (0 == capabilities.rateChannels), "no section control and no rates with Capabilities::documentationOnly");
 		}
 		for (const auto &error : check_geometry(implement.geometry(), capabilities))
 		{
@@ -138,6 +253,13 @@ namespace agiso
 		{
 			const Identity identity = implement.identity();
 			capabilities = implement.capabilities();
+			languages = implement.languages();
+			languageIndex = 0;
+			languageKnown = false;
+			languageVtSeen = false;
+			forcedLanguage.reset();
+			auxDevices = capabilities.auxFunctions.empty() ? std::vector<AuxDevice>() : implement.load_aux_assignments();
+			auxChanged = false;
 			implement.enter_safe_state(SafeReason::Startup);
 
 			// Nothing of these is there yet, so the machine can't be started before they are
@@ -146,6 +268,12 @@ namespace agiso
 			activeReasons |= capabilities.safeStateWithoutTractorSpeed ? bit(SafeReason::TractorLost) : 0;
 			set_geometry(implement.geometry());
 			operating = false;
+			service = false;
+			screenShown = false;
+			currentSpeed_kmh = 0;
+			machineSelectedDistance.last.reset();
+			groundDistance.last.reset();
+			wheelDistance.last.reset();
 			restartTc = false;
 			vtConnected = false;
 			speedSeen = false;
@@ -162,26 +290,51 @@ namespace agiso
 				stopButton->get_stop_all_implement_operations_state_event_dispatcher().add_listener([this](ShortcutButtonInterface::StopAllImplementOperationsState state) {
 					set_reason(SafeReason::StopAll, ShortcutButtonInterface::StopAllImplementOperationsState::StopImplementOperations == state);
 				});
-				speedMessages = std::make_unique<SpeedMessagesInterface>(nullptr); // listen only
-				speedMessages->initialize();
+				speedPort = canPort;
+				machineSelectedMessage = groundMessage = wheelMessage = SpeedMessage();
+				for (const auto parameterGroup : SPEED_MESSAGES)
+				{
+					CANNetworkManager::CANNetwork.add_global_parameter_group_number_callback(static_cast<std::uint32_t>(parameterGroup), on_speed_message, this);
+				}
+				gpsMessages = std::make_unique<NMEA2000MessageInterface>(nullptr, false, false, false, false, false, false, false); // too
+				gpsMessages->initialize();
 
 				if (capabilities.virtualTerminal || capabilities.taskController)
 				{
 					// The TC client also wants to know the VT, for the language
-					vtPartner = CANNetworkManager::CANNetwork.create_partnered_control_function(canPort, { NAMEFilter(NAME::NAMEParameters::FunctionCode, static_cast<std::uint8_t>(NAME::Function::VirtualTerminal)) });
+					std::vector<NAMEFilter> filter = { NAMEFilter(NAME::NAMEParameters::FunctionCode, static_cast<std::uint8_t>(NAME::Function::VirtualTerminal)) };
+					if (!capabilities.auxFunctions.empty())
+					{
+						filter.emplace_back(NAME::NAMEParameters::FunctionInstance, 0); // only this VT assigns inputs, ISO 11783-6, J.7
+					}
+					vtPartner = CANNetworkManager::CANNetwork.create_partnered_control_function(canPort, filter);
 				}
 				if (capabilities.virtualTerminal)
 				{
-					start_vt();
+					create_vt();
 				}
 				if (capabilities.taskController)
 				{
 					// ISO 11783-10, 6.7.1: normally the TC with function instance 0
 					tcPartner = CANNetworkManager::CANNetwork.create_partnered_control_function(canPort, { NAMEFilter(NAME::NAMEParameters::FunctionCode, static_cast<std::uint8_t>(NAME::Function::TaskController)), NAMEFilter(NAME::NAMEParameters::FunctionInstance, 0) });
-					if (!start_tc())
+					for (const std::string &language : languages)
 					{
-						errors.emplace_back("extend_ddop() failed");
+						if (nullptr == build_device_description(implement, ecu->get_NAME(), language))
+						{
+							errors.emplace_back("extend_ddop() failed for the language " + language);
+						}
 					}
+				}
+				languageWait_ms = SystemTiming::get_timestamp_ms();
+				languageRequest_ms = languageWait_ms - 1000;
+				if ((nullptr != vtPartner) && (languages.size() > 1))
+				{
+					languageMessages = std::make_unique<LanguageCommandInterface>(ecu, vtPartner);
+					languageMessages->initialize();
+				}
+				if (errors.empty())
+				{
+					update_language(languageWait_ms);
 				}
 			}
 		}
@@ -248,7 +401,12 @@ namespace agiso
 		functionalities.set_functionality_is_supported(Functionality::TaskControllerBasicClient, 1, capabilities.taskController);
 		functionalities.set_functionality_is_supported(Functionality::TaskControllerGeoClient, 1, geo);
 		functionalities.set_functionality_is_supported(Functionality::TaskControllerSectionControlClient, 1, sectionControl);
+		functionalities.set_functionality_is_supported(Functionality::AuxNFunctions, 1, !capabilities.auxFunctions.empty());
 		// The stack ignores the options of a functionality that is not there yet, so they come last
+		for (AuxType type : capabilities.auxFunctions)
+		{
+			functionalities.set_aux_N_functions_option_state(static_cast<ControlFunctionFunctionalities::AuxNOptions>(1U << static_cast<std::uint8_t>(type)), true);
+		}
 		if (geo)
 		{
 			functionalities.set_task_controller_geo_client_option(capabilities.rateChannels);
@@ -264,16 +422,14 @@ namespace agiso
 		geometry = value;
 		selectedSections.assign(geometry.sections.size(), true);
 		tcSections.assign(geometry.sections.size(), false);
+		externalSections.assign(geometry.sections.size(), false);
 		workingSections.assign(geometry.sections.size(), false);
-		automaticSections = false;
+		sectionSource = SectionSource::Operator;
 	}
 
-	void ImplementRuntime::start_vt()
+	void ImplementRuntime::create_vt()
 	{
-		const ObjectPool pool = implement.object_pool();
-		vt = std::make_shared<VirtualTerminalClient>(vtPartner, ecu);
-		vt->set_object_pool(0, pool.data, pool.size, pool.version);
-		vt->set_object_pool_scaling(0, pool.dataMaskSize, pool.softKeyHeight);
+		vt = std::make_shared<VtClient>(vtPartner, ecu, *this);
 		vt->get_vt_soft_key_event_dispatcher().add_listener([this](const VirtualTerminalClient::VTKeyEvent &event) {
 			queue_event({ VtEvent::Type::SoftKey, event.objectID, event.keyNumber, event.keyEvent, 0 });
 		});
@@ -283,12 +439,126 @@ namespace agiso
 		vt->get_vt_change_numeric_value_event_dispatcher().add_listener([this](const VirtualTerminalClient::VTChangeNumericValueEvent &event) {
 			queue_event({ VtEvent::Type::Number, event.objectID, 0, VtEvent::Action::ButtonUnlatchedOrReleased, event.value });
 		});
+		vt->get_vt_change_active_mask_event_dispatcher().add_listener([this](const VirtualTerminalClient::VTChangeActiveMaskEvent &event) {
+			LOCK_GUARD(Mutex, eventsMutex);
+			screenErrors.push_back({ event.maskObjectID, event.errorObjectID, event.poolDeleted });
+		});
+		vt->get_vt_change_soft_key_mask_event_dispatcher().add_listener([this](const VirtualTerminalClient::VTChangeSoftKeyMaskEvent &event) {
+			LOCK_GUARD(Mutex, eventsMutex);
+			screenErrors.push_back({ event.softKeyMaskObjectID, NULL_OBJECT_ID, event.poolDeleted });
+		});
+		if (!capabilities.auxFunctions.empty())
+		{
+			vt->set_auxiliary_functions_enabled(true);
+			vt->set_auxiliary_assignment_callbacks(VtClient::load_aux, VtClient::store_aux, this);
+			vt->get_auxiliary_function_event_dispatcher().add_listener([this](const VirtualTerminalClient::AuxiliaryFunctionEvent &event) {
+				queue_aux(event);
+			});
+		}
+	}
+
+	void ImplementRuntime::begin_vt()
+	{
+		const ObjectPool pool = implement.object_pool(languages[languageIndex]);
+		if (pool.ownScaling)
+		{
+			vt->register_object_pool_data_chunk_callback(0, pool.size, VtClient::read_pool, pool.version);
+		}
+		else
+		{
+			vt->set_object_pool(0, pool.data, pool.size, pool.version);
+			vt->set_object_pool_scaling(0, pool.dataMaskSize, pool.softKeyHeight);
+		}
 		vt->initialize(false); // no thread, update() runs it
+	}
+
+	std::optional<std::size_t> ImplementRuntime::wanted_language(std::uint32_t now_ms)
+	{
+		if (forcedLanguage.has_value())
+		{
+			return forcedLanguage;
+		}
+		if (nullptr == languageMessages)
+		{
+			return 0;
+		}
+		if (0 != languageMessages->get_language_command_timestamp())
+		{
+			std::string code = languageMessages->get_language_code();
+			std::transform(code.begin(), code.end(), code.begin(), [](char c) { return ((c >= 'A') && (c <= 'Z')) ? static_cast<char>(c - 'A' + 'a') : c; });
+			const auto found = std::find(languages.begin(), languages.end(), code);
+			return (languages.end() == found) ? 0 : static_cast<std::size_t>(found - languages.begin());
+		}
+		if (languageKnown)
+		{
+			return std::nullopt; // the first one was chosen without an answer, that is still the best we know
+		}
+		const bool vtThere = vtPartner->get_address_valid() && ecu->get_address_valid();
+		if (vtThere && !languageVtSeen)
+		{
+			languageVtSeen = true;
+			languageWait_ms = now_ms;
+		}
+		if (vtThere && (now_ms - languageRequest_ms >= 1000))
+		{
+			languageRequest_ms = now_ms;
+			languageMessages->send_request_language_command();
+		}
+		if (now_ms - languageWait_ms >= (languageVtSeen ? LANGUAGE_WAIT_MS : NO_VT_WAIT_MS))
+		{
+			return 0;
+		}
+		return std::nullopt;
+	}
+
+	void ImplementRuntime::update_language(std::uint32_t now_ms)
+	{
+		const auto wanted = wanted_language(now_ms);
+		if (!wanted.has_value() || (languageKnown && (wanted.value() == languageIndex)))
+		{
+			return;
+		}
+		if (languageKnown)
+		{
+			if (operating || service)
+			{
+				return; // it takes the screen away, so it has to wait
+			}
+			if (nullptr != vt)
+			{
+				vt->terminate(); // before the index changes, the CAN thread may be reading the old pool
+			}
+			restartTc = (nullptr != tc);
+		}
+		languageIndex = wanted.value();
+		if (nullptr != vt)
+		{
+			begin_vt();
+		}
+		if ((nullptr != tcPartner) && !languageKnown)
+		{
+			start_tc();
+		}
+		languageKnown = true;
+	}
+
+	bool ImplementRuntime::set_language(const std::string &language)
+	{
+		const auto found = std::find(languages.begin(), languages.end(), language);
+		if (language.empty())
+		{
+			forcedLanguage.reset();
+		}
+		else if (languages.end() != found)
+		{
+			forcedLanguage = static_cast<std::size_t>(found - languages.begin());
+		}
+		return language.empty() || (languages.end() != found);
 	}
 
 	bool ImplementRuntime::start_tc()
 	{
-		auto description = build_device_description(implement, ecu->get_NAME());
+		auto description = build_device_description(implement, ecu->get_NAME(), languages[languageIndex]);
 		if (nullptr == description)
 		{
 			return false;
@@ -310,6 +580,7 @@ namespace agiso
 		}
 		started = false;
 		operating = false;
+		service = false;
 		implement.enter_safe_state(SafeReason::Shutdown); // first, whatever happens to the bus below
 
 		if (nullptr != tc)
@@ -319,10 +590,16 @@ namespace agiso
 		}
 		if (nullptr != vt)
 		{
-			vt->terminate();
+			vt->terminate(); // stores the last assignments
 			vt.reset();
+			save_aux();
 		}
-		speedMessages.reset();
+		languageMessages.reset();
+		gpsMessages.reset();
+		for (const auto parameterGroup : SPEED_MESSAGES)
+		{
+			CANNetworkManager::CANNetwork.remove_global_parameter_group_number_callback(static_cast<std::uint32_t>(parameterGroup), on_speed_message, this);
+		}
 		stopButton.reset();
 		if (nullptr != diagnostics)
 		{
@@ -343,6 +620,9 @@ namespace agiso
 		ecu.reset();
 		LOCK_GUARD(Mutex, eventsMutex);
 		events.clear();
+		auxEvents.clear();
+		auxInputs.clear();
+		screenErrors.clear();
 	}
 
 	void ImplementRuntime::update()
@@ -358,14 +638,15 @@ namespace agiso
 
 		// 1. What makes the machine stop comes before anything that could start or move it
 		stopButton->update();
-		speedMessages->update();
-		in.speed_kmh = read_speed();
-		if (in.speed_kmh.has_value())
+		gpsMessages->update();
+		read_speed(in);
+		if (in.speeds.machineSelected || in.speeds.ground || in.speeds.wheel)
 		{
 			lastSpeed_ms = now_ms;
 			speedSeen = true;
 		}
-		if (nullptr != vt)
+		update_language(now_ms);
+		if ((nullptr != vt) && languageKnown)
 		{
 			vt->update();
 		}
@@ -376,7 +657,26 @@ namespace agiso
 			// A key pressed just before the VT went away must not start the machine
 			LOCK_GUARD(Mutex, eventsMutex);
 			events.clear();
+			auxEvents.clear();
+			auxInputs.clear();
 		}
+		screenShown = vtConnected && (vt->get_active_working_set_master_address() == ecu->get_address());
+		std::vector<VtScreenError> newErrors;
+		{
+			LOCK_GUARD(Mutex, eventsMutex);
+			newErrors.swap(screenErrors);
+			if (!newErrors.empty())
+			{
+				events.clear(); // pressed on a screen that may not be there, or before the machine stopped
+				auxEvents.clear();
+			}
+		}
+		for (const VtScreenError &error : newErrors)
+		{
+			set_reason(SafeReason::ScreenError, true);
+			implement.on_vt_screen_error(error);
+		}
+		set_reason(SafeReason::ScreenError, false);
 		set_reason(SafeReason::AddressLost, !ecu->get_address_valid());
 		set_reason(SafeReason::VtLost, capabilities.virtualTerminal && !vtConnected);
 		set_reason(SafeReason::TractorLost, capabilities.safeStateWithoutTractorSpeed && (!speedSeen || (now_ms - lastSpeed_ms > TRACTOR_TIMEOUT_MS)));
@@ -413,41 +713,59 @@ namespace agiso
 			implement.on_vt_connected();
 		}
 		std::vector<VtEvent> newEvents;
+		std::vector<AuxEvent> newAuxEvents;
 		{
 			LOCK_GUARD(Mutex, eventsMutex);
 			newEvents.swap(events);
+			newAuxEvents.swap(auxEvents);
 		}
 		for (const auto &event : newEvents)
 		{
 			implement.on_vt_event(event);
 		}
+		for (const auto &event : newAuxEvents)
+		{
+			implement.on_aux_event(event);
+		}
+		save_aux();
+		update_service(now_ms);
 
 		// 4. The machine
 		in.vtConnected = vtConnected;
+		in.screenShown = screenShown;
 		in.operating = operating;
+		in.service = service;
 		decide_sections(in);
 		implement.tick(in);
 	}
 
 	void ImplementRuntime::decide_sections(Inputs &in)
 	{
-		if (automaticSections && !in.tcConnected)
+		bool lost = (SectionSource::TaskController == sectionSource) && !in.tcConnected;
+		if (SectionSource::External == sectionSource)
 		{
-			// The operator goes on from what the TC did last, so no section opens by itself when the TC goes away
+			const auto external = implement.external_sections();
+			lost = !external.has_value() || (external.value().size() != selectedSections.size());
+			externalSections = lost ? externalSections : external.value();
+		}
+		const std::vector<bool> &automatic = (SectionSource::External == sectionSource) ? externalSections : tcSections;
+		if (lost)
+		{
+			// The operator goes on from what the source did last, so no section opens by itself when it goes away
 			for (std::size_t i = 0; i < selectedSections.size(); i++)
 			{
-				selectedSections[i] = selectedSections[i] && tcSections[i];
+				selectedSections[i] = selectedSections[i] && automatic[i];
 			}
-			automaticSections = false;
+			sectionSource = SectionSource::Operator;
 		}
 		in.inWorkPosition = !geometry.workSwitch || implement.read_work_switch();
-		in.sectionsAutomatic = automaticSections;
+		in.sectionSource = sectionSource;
 
 		const std::vector<bool> before = workingSections;
 		std::int32_t width_mm = 0;
 		for (std::size_t i = 0; i < workingSections.size(); i++)
 		{
-			workingSections[i] = operating && in.inWorkPosition && selectedSections[i] && (!automaticSections || tcSections[i]);
+			workingSections[i] = (operating || capabilities.documentationOnly) && in.inWorkPosition && selectedSections[i] && ((SectionSource::Operator == sectionSource) || automatic[i]);
 			width_mm += workingSections[i] ? geometry.sections[i].width_mm : 0;
 		}
 		in.sections = workingSections;
@@ -477,17 +795,27 @@ namespace agiso
 		return (index < selectedSections.size()) && selectedSections[index];
 	}
 
-	bool ImplementRuntime::request_automatic_sections(bool on)
+	bool ImplementRuntime::request_automatic_sections(bool on, SectionSource source)
 	{
-		const bool possible = geometry.sectionControl && (nullptr != tc) && tc->get_is_connected();
-		if ((on != automaticSections) && (!on || possible))
+		const SectionSource wanted = on ? source : SectionSource::Operator;
+		if (wanted == sectionSource)
 		{
-			automaticSections = on;
-			// Nothing works until the TC says so
+			return true;
+		}
+		bool possible = !on;
+		if (on && geometry.sectionControl && (SectionSource::Operator == sectionSource))
+		{
+			possible = (SectionSource::TaskController == source) ? ((nullptr != tc) && tc->get_is_connected()) : implement.external_sections().has_value();
+		}
+		if (possible)
+		{
+			sectionSource = wanted;
+			// Nothing works until the source says so
 			tcSections.assign(tcSections.size(), false);
+			externalSections.assign(externalSections.size(), false);
 			tc_value_changed(ddop::BOOM_ELEMENT, number(DataDescriptionIndex::SectionControlState));
 		}
-		return on == automaticSections;
+		return possible;
 	}
 
 	bool ImplementRuntime::geometry_changed()
@@ -552,7 +880,7 @@ namespace agiso
 			}
 			if (geometry.sectionControl && (number(DataDescriptionIndex::SectionControlState) == ddi))
 			{
-				value = automaticSections ? 1 : 0;
+				value = (SectionSource::TaskController == sectionSource) ? 1 : 0;
 				return true;
 			}
 			if (geometry.sectionControl && (ddi >= SETPOINT_SECTIONS) && (ddi < SETPOINT_SECTIONS + groups))
@@ -576,6 +904,10 @@ namespace agiso
 			}
 			if (geometry.sectionControl && (number(DataDescriptionIndex::SectionControlState) == ddi))
 			{
+				if ((1 != value) && (SectionSource::External == sectionSource))
+				{
+					return true; // it is off for the TC already
+				}
 				return request_automatic_sections(1 == value);
 			}
 			if (geometry.sectionControl && (ddi >= SETPOINT_SECTIONS) && (ddi < SETPOINT_SECTIONS + groups))
@@ -601,9 +933,10 @@ namespace agiso
 		{
 			operating = false;
 		}
-		else if (started && (0 == activeReasons))
+		else if (started && (0 == activeReasons) && !capabilities.documentationOnly)
 		{
 			operating = true;
+			service = false;
 		}
 		return on == operating;
 	}
@@ -620,6 +953,7 @@ namespace agiso
 		{
 			activeReasons |= bit(reason);
 			operating = false; // and nothing but the operator switches it on again
+			service = false;
 			implement.enter_safe_state(reason);
 		}
 		else if (!active && wasActive)
@@ -628,34 +962,171 @@ namespace agiso
 		}
 	}
 
-	std::optional<float> ImplementRuntime::read_speed()
+	bool ImplementRuntime::begin_service(Service mode)
 	{
-		// The interface forgets a sender that went silent, so what is there is fresh
-		if (0 != speedMessages->get_number_received_machine_selected_speed_sources())
+		const bool reachable = (Service::WhileHeld == mode) || screenShown;
+		if (started && !operating && !service && reachable && !capabilities.documentationOnly && !get_reason_active(SafeReason::StopAll) && (currentSpeed_kmh <= SERVICE_MAX_SPEED_KMH))
 		{
-			const std::uint32_t speed = speedMessages->get_received_machine_selected_speed(0)->get_machine_speed();
-			if (speed <= MAX_VALID_SPEED)
-			{
-				return static_cast<float>(speed) * MM_PER_S_TO_KMH;
-			}
+			service = true;
+			serviceMode = mode;
+			serviceHeld_ms = SystemTiming::get_timestamp_ms();
+			return true;
 		}
-		if (0 != speedMessages->get_number_received_ground_based_speed_sources())
+		return false;
+	}
+
+	bool ImplementRuntime::hold_service()
+	{
+		if (service)
 		{
-			const std::uint32_t speed = speedMessages->get_received_ground_based_speed(0)->get_machine_speed();
-			if (speed <= MAX_VALID_SPEED)
-			{
-				return static_cast<float>(speed) * MM_PER_S_TO_KMH;
-			}
+			serviceHeld_ms = SystemTiming::get_timestamp_ms();
 		}
-		if (0 != speedMessages->get_number_received_wheel_based_speed_sources())
+		return service;
+	}
+
+	void ImplementRuntime::update_service(std::uint32_t now_ms)
+	{
+		const bool held = (Service::WhileHeld == serviceMode) ? (now_ms - serviceHeld_ms <= SERVICE_HOLD_MS) : screenShown;
+		service = service && held && (currentSpeed_kmh <= SERVICE_MAX_SPEED_KMH);
+	}
+
+	std::optional<double> ImplementRuntime::DistanceCounter::take(std::uint32_t raw)
+	{
+		if (raw >= DISTANCE_MODULUS)
 		{
-			const std::uint32_t speed = speedMessages->get_received_wheel_based_speed(0)->get_machine_speed();
-			if (speed <= MAX_VALID_SPEED)
-			{
-				return static_cast<float>(speed) * MM_PER_S_TO_KMH;
-			}
+			last.reset();
+			return std::nullopt; // error or not available
 		}
-		return std::nullopt;
+		const std::uint32_t before = last.value_or(raw);
+		last = raw;
+		const std::uint32_t step_mm = (raw >= before) ? (raw - before) : (raw + (DISTANCE_MODULUS - before));
+		const double step_m = step_mm / 1000.0;
+		return (step_m <= MAX_DISTANCE_STEP_M) ? step_m : 0.0;
+	}
+
+	SpeedSources ImplementRuntime::read_speeds()
+	{
+		SpeedSources result;
+		SpeedMessage machineSelected, ground, wheel;
+		{
+			LOCK_GUARD(Mutex, eventsMutex);
+			machineSelected = machineSelectedMessage;
+			ground = groundMessage;
+			wheel = wheelMessage;
+		}
+		auto read = [](const SpeedMessage &message, SpeedSource source, DistanceCounter &counter) -> std::optional<Speed> {
+			if (!message.received || (message.speed_mm_s > MAX_VALID_SPEED) || SystemTiming::time_expired_ms(message.time_ms, SPEED_TIMEOUT_MS))
+			{
+				counter.last.reset();
+				return std::nullopt;
+			}
+			Speed speed;
+			speed.source = source;
+			speed.kmh = static_cast<float>(message.speed_mm_s) * MM_PER_S_TO_KMH;
+			speed.direction = direction(message.direction);
+			speed.distance_m = counter.take(message.distance_mm);
+			return speed;
+		};
+		result.machineSelected = read(machineSelected, SpeedSource::MachineSelected, machineSelectedDistance);
+		result.ground = read(ground, SpeedSource::Ground, groundDistance);
+		result.wheel = read(wheel, SpeedSource::Wheel, wheelDistance);
+		const auto gps = gpsMessages->get_received_course_speed_over_ground_message(0);
+		if ((nullptr != gps) && (gps->get_raw_speed_over_ground() <= 0xFFFC)) // above it: error or not available
+		{
+			Speed speed;
+			speed.source = SpeedSource::Gps;
+			speed.kmh = static_cast<float>(gps->get_raw_speed_over_ground()) * 0.036f; // 0.01 m/s
+			result.gps = speed;
+		}
+		return result;
+	}
+
+	void ImplementRuntime::on_speed_message(const CANMessage &message, void *parent)
+	{
+		auto &owner = *static_cast<ImplementRuntime *>(parent);
+		if ((message.get_can_port_index() != owner.speedPort) || (CAN_DATA_LENGTH != message.get_data_length()))
+		{
+			return;
+		}
+		SpeedMessage current;
+		current.speed_mm_s = message.get_uint16_at(0);
+		current.distance_mm = message.get_uint32_at(2);
+		current.direction = message.get_uint8_at(7) & 0x03;
+		current.time_ms = SystemTiming::get_timestamp_ms();
+		current.sender = message.get_identifier().get_source_address();
+		current.received = true;
+
+		Mutex &mutex = owner.eventsMutex;
+		LOCK_GUARD(Mutex, mutex);
+		const auto parameterGroup = static_cast<CANLibParameterGroupNumber>(message.get_identifier().get_parameter_group_number());
+		SpeedMessage &last = (CANLibParameterGroupNumber::MachineSelectedSpeed == parameterGroup) ? owner.machineSelectedMessage :
+		                                                                                          ((CANLibParameterGroupNumber::GroundBasedSpeedAndDistance == parameterGroup) ? owner.groundMessage : owner.wheelMessage);
+		// Two senders have two distance counters: stay with the first one as long as it is there
+		if (!last.received || (last.sender == current.sender) || SystemTiming::time_expired_ms(last.time_ms, SPEED_TIMEOUT_MS))
+		{
+			last = current;
+		}
+	}
+
+	void ImplementRuntime::read_speed(Inputs &in)
+	{
+		in.speeds = read_speeds();
+		const auto speed = implement.choose_speed(in.speeds);
+		currentSpeed_kmh = 0;
+		if (speed.has_value() && std::isfinite(speed->kmh) && (speed->kmh >= 0.0f))
+		{
+			currentSpeed_kmh = speed->kmh;
+			in.speed_kmh = speed->kmh;
+			in.speedSource = speed->source;
+			in.direction = speed->direction;
+			in.distance_m = speed->distance_m.value_or(static_cast<double>(speed->kmh) / 3.6 * in.elapsed_s);
+		}
+	}
+
+	void ImplementRuntime::queue_aux(const VirtualTerminalClient::AuxiliaryFunctionEvent &event)
+	{
+		AuxEvent result;
+		result.functionId = event.function.functionObjectID;
+		result.type = event.function.functionType;
+		result.value1 = event.value1;
+		result.value2 = event.value2;
+		LOCK_GUARD(Mutex, eventsMutex);
+		// Value 2 of a boolean input counts how often it was switched on (Table J.5), and the state is repeated every second.
+		// What we see first, after a gap or from another input is only where we start: a switch that was left on, a joystick
+		// that restarted or a new assignment is nothing the operator did now.
+		const std::uint32_t now_ms = SystemTiming::get_timestamp_ms();
+		const AuxInput current = { result.functionId, event.function.inputObjectID, result.value2, now_ms };
+		const auto previous = std::find_if(auxInputs.begin(), auxInputs.end(), [&](const AuxInput &i) { return i.functionId == current.functionId; });
+		if (auxInputs.end() == previous)
+		{
+			auxInputs.push_back(current);
+		}
+		else
+		{
+			const auto times = static_cast<std::uint16_t>(current.count - previous->count);
+			result.activated = is_boolean(result.type) && (0 != result.value1) && (previous->inputId == current.inputId) &&
+			  (now_ms - previous->time_ms <= AUX_REPEAT_MS) && (0 != times) && (times <= MAX_AUX_ACTIVATIONS);
+			*previous = current;
+		}
+		if (auxEvents.size() < MAX_QUEUED_EVENTS)
+		{
+			auxEvents.push_back(result);
+		}
+	}
+
+	void ImplementRuntime::save_aux()
+	{
+		std::vector<AuxDevice> devices;
+		{
+			LOCK_GUARD(Mutex, eventsMutex);
+			if (!auxChanged)
+			{
+				return;
+			}
+			auxChanged = false;
+			devices = auxDevices;
+		}
+		implement.save_aux_assignments(devices);
 	}
 
 	void ImplementRuntime::queue_event(const VtEvent &event)

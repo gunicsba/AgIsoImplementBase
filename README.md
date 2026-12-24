@@ -14,6 +14,9 @@ One class, made from [`agiso::Implement`](include/agiso_implement/implement.hpp)
 | With a Task Controller | `geometry()`: connector, offsets, sections and their widths, section control, work switch |
 | With a Virtual Terminal | `object_pool()`, `on_vt_event()`, `on_vt_connected()` |
 | For your own values in the TC | `extend_ddop()`, `tc_read()`, `tc_write()` |
+| With a joystick (AUX-N) | `on_aux_event()`, `load_aux_assignments()`, `save_aux_assignments()` |
+| With your own speed sensor | `choose_speed()` |
+| With more than one language | `languages()`, `translate()` |
 
 What is missing does not compile, or `start()` refuses it and says what it is.
 
@@ -24,15 +27,17 @@ What is missing does not compile, or `start()` refuses it and says what it is.
 - **Device description (DDOP)** from the geometry, with a structure label that changes with it
 - **Section control:** the operator, the work switch and the TC decided into one `in.sections`
 - **Area counter**
-- **Tractor speed**
-- **Safe state** when the VT, the tractor or the address is lost, and with the *Stop all implement operations* button
+- **Speed, direction and distance** with their source, from the tractor or from your own sensor
+- **Languages:** the pool and the device description follow the VT, as many languages as you have
+- **AUX-N:** the assignments, and a clear "it was activated just now"
+- **Safe state** when the VT, the tractor or the address is lost, and with the *Stop all implement operations* button. An error in a mask stops the machine too
 
 `tick()` gets everything in one struct. A simple machine only copies `in.sections` to its valves.
 
 ## Two rules
 
-1. **Nothing moves unless `in.operating` is true.** It is off after the start and goes off with every reason for the safe state.
-2. **Only the operator switches it on**, with `request_operation(true)` from a key. A connection that comes back, a released stop button or the TC never does.
+1. **Nothing moves unless `in.operating` or `in.service` is true.** The first is for work, the second for a calibration or test run on the standing machine. Both are off after the start and go off with every reason for the safe state.
+2. **Only the operator switches it on**, with `request_operation(true)` or `begin_service()` from a key. A connection that comes back, a released stop button or the TC never does.
 
 ## Start a new machine
 
@@ -44,9 +49,17 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release -j 8
 ```
 
-`TemplateMachine 127.0.0.1:30002` runs it on a CANlink hub or adapter. After a change in `template/tools/make_pool.py` run it to make the screen again.
+`TemplateMachine 127.0.0.1:30002` runs it on a CANlink hub or adapter. It has a small screen of its own, and prints when a section opens or closes. START needs a speed from a tractor, real or simulated. After a change in `template/tools/make_pool.py` run it to make the screen again.
 
 On an ECU, call `ImplementRuntime::update()` from one task, every 50 ms or more often, after `CANHardwareInterface::start()`.
+
+## AgOpenGPS
+
+[`agopengps.hpp`](include/agiso_implement/agopengps.hpp) reads the speed and the sections from the UDP packets of AgOpenGPS. It is optional and off by default, and nothing in the base needs it.
+
+## A newer version of the base
+
+[CHANGES.md](CHANGES.md) tells what to change in a machine, step by step. It is written so that an AI agent can follow it.
 
 ## Requirements and tests
 

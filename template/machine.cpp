@@ -100,8 +100,9 @@ void Machine::on_start(agiso::ImplementRuntime &runtimeToUse)
 	runtime = &runtimeToUse;
 }
 
-agiso::ObjectPool Machine::object_pool() const
+agiso::ObjectPool Machine::object_pool(const std::string &) const
 {
+	// CHANGE: one pool for each of languages(), if the machine has more than English
 	return { pool::DATA, sizeof(pool::DATA), pool::VERSION };
 }
 
@@ -159,7 +160,7 @@ void Machine::show_number(std::uint16_t id, std::uint32_t value)
 
 // The base describes the geometry, the sections, the work state and the area. Only the tank is ours.
 
-bool Machine::extend_ddop(DeviceDescriptorObjectPool &pool) const
+bool Machine::extend_ddop(DeviceDescriptorObjectPool &pool, const std::string &) const
 {
 	enum : std::uint16_t
 	{

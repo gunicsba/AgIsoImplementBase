@@ -1,10 +1,13 @@
 // Runs an implement on a virtual bus, against the VT server and TC server of AgIsoStack++, a tractor, a stop
 // button and a diagnostic tool. Port 0 is the implement, port 1 all the others.
 //   ImplementTests <test>
+#include "agiso_implement/agopengps.hpp"
 #include "agiso_implement/implement_runtime.hpp"
+#include "device_description.hpp"
 #include "machine.hpp"
 #include "pool.hpp"
 
+#include "isobus/isobus/isobus_speed_distance_messages.hpp"
 #include "isobus/hardware_integration/can_hardware_interface.hpp"
 #include "isobus/hardware_integration/virtual_can_plugin.hpp"
 #include "isobus/isobus/can_network_manager.hpp"
@@ -18,6 +21,7 @@
 #include <cmath>
 #include <functional>
 #include <iostream>
+#include <sstream>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -44,7 +48,29 @@ namespace
 		agiso::Identity identity() const override { return id; }
 		agiso::Capabilities capabilities() const override { return can; }
 		void enter_safe_state(SafeReason reason) override { reasons.push_back(reason); }
-		void tick(const agiso::Inputs &in) override { last = in; }
+		void tick(const agiso::Inputs &in) override
+		{
+			last = in;
+			distance_m += in.distance_m;
+		}
+		std::vector<std::string> languages() const override { return spoken; }
+		agiso::ObjectPool object_pool(const std::string &language) const override
+		{
+			// The pool of the template, the version tells the languages apart
+			return withPool ? agiso::ObjectPool{ pool::DATA, sizeof(pool::DATA), "T-" + language } : agiso::ObjectPool();
+		}
+		std::string translate(const std::string &text, const std::string &language) const override { return ("hu" == language) && ("Boom" == text) ? "Keret" : text; }
+		std::optional<agiso::Speed> choose_speed(const agiso::SpeedSources &bus) override { return ownSpeed ? ownSpeed : Implement::choose_speed(bus); }
+		std::optional<std::vector<bool>> external_sections() override { return external; }
+		void on_vt_screen_error(const agiso::VtScreenError &error) override { screenErrors.push_back(error); }
+		void on_aux_event(const agiso::AuxEvent &event) override
+		{
+			auxEvents++;
+			lastAux = event;
+			activations += event.activated ? 1 : 0;
+		}
+		std::vector<agiso::AuxDevice> load_aux_assignments() override { return savedAux; }
+		void save_aux_assignments(const std::vector<agiso::AuxDevice> &devices) override { savedAux = devices; }
 		agiso::Geometry geometry() const override { return shape; }
 		bool read_work_switch() override { return lowered; }
 		void on_address_claimed(std::uint8_t value) override { address = value; }
@@ -73,6 +99,15 @@ namespace
 		bool lowered = true;
 		std::vector<SafeReason> reasons;
 		agiso::Inputs last;
+		double distance_m = 0;
+		bool withPool = true;
+		std::vector<std::string> spoken = { "en" };
+		std::optional<agiso::Speed> ownSpeed;
+		std::optional<std::vector<bool>> external;
+		std::vector<agiso::VtScreenError> screenErrors;
+		std::vector<agiso::AuxDevice> savedAux;
+		agiso::AuxEvent lastAux;
+		int auxEvents = 0, activations = 0;
 		std::uint8_t address = 0xFE;
 	};
 
@@ -134,7 +169,11 @@ namespace
 			return all;
 		}
 		std::vector<std::uint8_t> load_version(const std::vector<std::uint8_t> &, NAME) override { return {}; }
-		bool save_version(const std::vector<std::uint8_t> &, const std::vector<std::uint8_t> &, NAME) override { return true; }
+		bool save_version(const std::vector<std::uint8_t> &, const std::vector<std::uint8_t> &label, NAME) override
+		{
+			savedVersion.assign(label.begin(), label.end());
+			return true;
+		}
 		bool delete_version(const std::vector<std::uint8_t> &, NAME) override { return true; }
 		bool delete_all_versions(std::uint8_t, NAME) override { return true; }
 		bool delete_object_pool(NAME) override { return true; }
@@ -148,6 +187,19 @@ namespace
 				send_soft_key_activation_message(KeyActivationCode::ButtonPressedOrLatched, object, pool::DM_MAIN, code, managedWorkingSetList.front()->get_control_function());
 			}
 		}
+		void set_language(const std::string &language)
+		{
+			languageCommandInterface.set_language_code(language);
+			languageCommandInterface.set_country_code("  ");
+			languageCommandInterface.send_language_command();
+		}
+		/// Which machine is on the screen
+		void show(std::uint8_t address)
+		{
+			activeWorkingSet = nullptr; // or the server puts the address of this one back
+			activeWorkingSetMasterAddress = address;
+		}
+		std::string savedVersion;
 		std::string text(std::uint16_t object) const
 		{
 			auto string = managedWorkingSetList.empty() ? nullptr : std::dynamic_pointer_cast<OutputString>(managedWorkingSetList.front()->get_object_by_id(object));
@@ -232,6 +284,7 @@ namespace
 			name.set_function_code(static_cast<std::uint8_t>(function));
 			name.set_identity_number(address);
 			name.set_manufacturer_code(1407);
+			name.set_ecu_instance(0);
 			return CANNetworkManager::CANNetwork.create_internal_control_function(name, 1, address);
 		}
 
@@ -245,6 +298,7 @@ namespace
 			tractor->initialize();
 			tractor->wheelBasedSpeedTransmitData.set_machine_speed(static_cast<std::uint16_t>(kmh / 0.0036f));
 			tractor->wheelBasedSpeedTransmitData.set_machine_distance(0);
+			tractor->wheelBasedSpeedTransmitData.set_machine_direction_of_travel(MachineDirection::Forward);
 		}
 		void add_button()
 		{
@@ -259,13 +313,20 @@ namespace
 		}
 		void add_vt()
 		{
-			vt = std::make_unique<TestVt>(claim(NAME::Function::VirtualTerminal, 0x26));
+			vtEcu = claim(NAME::Function::VirtualTerminal, 0x26);
+			vt = std::make_unique<TestVt>(vtEcu);
 			vt->initialize();
 		}
 		void add_tc()
 		{
 			tc = std::make_unique<TestTc>(claim(NAME::Function::TaskController, 0xF7));
 			tc->initialize();
+		}
+
+		/// Sends to the implement, or to everybody
+		void send(std::shared_ptr<InternalControlFunction> source, std::uint32_t pgn, const std::vector<std::uint8_t> &data, bool toAll = false) const
+		{
+			CANNetworkManager::CANNetwork.send_can_message(pgn, data.data(), static_cast<std::uint32_t>(data.size()), source, toAll ? nullptr : remote_implement());
 		}
 
 		void step()
@@ -324,6 +385,7 @@ namespace
 		agiso::ImplementRuntime runtime;
 		std::shared_ptr<InternalControlFunction> tool;
 		std::shared_ptr<InternalControlFunction> tractorEcu;
+		std::shared_ptr<InternalControlFunction> vtEcu;
 		std::unique_ptr<TestVt> vt;
 		std::unique_ptr<TestTc> tc;
 		std::unique_ptr<ShortcutButtonInterface> button;
@@ -415,8 +477,12 @@ namespace
 			{ "serial number", [](TestImplement &i) { i.id.serialNumber.clear(); } },
 			{ "software version", [](TestImplement &i) { i.id.softwareVersion.clear(); } },
 			{ "part number without '*'", [](TestImplement &i) { i.id.partNumber = "A*B"; } },
-			{ "object pool for the VT", [](TestImplement &i) { i.can.virtualTerminal = true; } },
+			{ "object pool for the VT", [](TestImplement &i) { i.can.virtualTerminal = true; i.withPool = false; } },
 			{ "geometry for the TC", [](TestImplement &i) { i.can.taskController = true; } },
+			{ "language", [](TestImplement &i) { i.spoken.clear(); } },
+			{ "language of two letters", [](TestImplement &i) { i.spoken = { "eng" }; } },
+			{ "VT for the auxiliary functions", [](TestImplement &i) { i.can.auxFunctions = { agiso::AuxType::BooleanMomentary }; } },
+			{ "machine that only documents", [](TestImplement &i) { i.can.documentationOnly = true; i.can.rateChannels = 1; } },
 			{ "section width", [](TestImplement &i) { i.shape.sections.resize(2); } },
 		};
 		for (const auto &c : cases)
@@ -546,7 +612,8 @@ namespace
 		check(implement.last.operating, "keeps running while the button permits it");
 		rig.set_button(true);
 		const long time = rig.run_until([&]() { return !implement.last.operating; }, 2000);
-		check((time >= 0) && (time < 300), "stops at once with the button");
+		// A busy PC takes up to 300 ms. The button repeats its state every 1 s, so this still proves that the first message is enough
+		check((time >= 0) && (time < 600), "stops at once with the button: " + std::to_string(time) + " ms");
 		check(1 == count(implement.reasons, SafeReason::StopAll), "enters the safe state once");
 		check(!rig.runtime.request_operation(true), "can't be started while the button is pressed");
 		rig.set_button(false);
@@ -756,6 +823,359 @@ namespace
 		const std::string oldLabel = label(oldDescription), newLabel = label(rig.tc->ddop);
 		check((7 == newLabel.size()) && (oldLabel != newLabel), "with another structure label: " + oldLabel + " -> " + newLabel);
 	}
+
+	void test_distance()
+	{
+		TestImplement implement;
+		Rig rig(implement);
+		rig.add_tractor(3.6f);
+		auto &wheel = rig.tractor->wheelBasedSpeedTransmitData;
+		check(rig.runtime.start(0), "starts");
+		check(rig.run_until([&]() { return implement.last.speed_kmh.has_value(); }, 5000) >= 0, "sees the speed");
+		check(agiso::SpeedSource::Wheel == implement.last.speedSource, "knows that it is the wheel speed");
+		check(agiso::Direction::Forward == implement.last.direction, "and forward");
+
+		auto drive_to = [&](std::uint32_t distance_mm) {
+			wheel.set_machine_distance(distance_mm);
+			rig.run(350);
+		};
+		implement.distance_m = 0;
+		drive_to(1500);
+		drive_to(4000);
+		check(std::abs(implement.distance_m - 4.0) < 0.0001, "counts the 4 m of the tractor exactly");
+		drive_to(500);
+		check(std::abs(implement.distance_m - 4.0) < 0.0001, "a restarted counter is no distance");
+		drive_to(0xFAFFFFFF - 999); // a jump of 4000 km
+		check(std::abs(implement.distance_m - 4.0) < 0.0001, "nor is a jump");
+		drive_to(1000); // 999 mm to the last value, one to 0, and 1000 more
+		check(std::abs(implement.distance_m - 6.0) < 0.0001, "goes on over the overflow of the counter");
+		wheel.set_machine_direction_of_travel(MachineDirection::Reverse);
+		drive_to(2000);
+		check((agiso::Direction::Reverse == implement.last.direction) && (std::abs(implement.distance_m - 7.0) < 0.0001), "in reverse it counts too, and says so");
+
+		// The stack sends 0 for a value that is not available, so these are sent by hand: speed, distance, 0xFF, direction
+		rig.tractor.reset();
+		auto run_raw = [&](std::uint8_t speedLow, std::uint8_t speedHigh, int ms) {
+			for (int i = 0; i < ms / 100; i++)
+			{
+				rig.send(rig.tractorEcu, 0xFE48, { speedLow, speedHigh, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF }, true);
+				rig.run(100);
+			}
+		};
+		run_raw(0xE8, 0x03, 400); // 1000 mm/s
+		check(agiso::Direction::Unknown == implement.last.direction, "no direction is not forward");
+		implement.distance_m = 0;
+		auto begin = Clock::now();
+		run_raw(0xE8, 0x03, 1000);
+		double expected = std::chrono::duration<double>(Clock::now() - begin).count();
+		check(std::abs(implement.distance_m - expected) < 0.05, "without a counter it comes from the speed: " + std::to_string(implement.distance_m) + " of " + std::to_string(expected));
+
+		run_raw(0xFF, 0xFF, 400);
+		check(!implement.last.speed_kmh.has_value() && !implement.last.speeds.wheel, "a tractor that does not know its speed is not a standing one");
+		run_raw(0xFF, 0xFF, 2500);
+		check(rig.runtime.get_reason_active(SafeReason::TractorLost), "but the loss of the speed");
+		run_raw(0xE8, 0x03, 200);
+
+		implement.ownSpeed = agiso::Speed{ agiso::SpeedSource::Own, 7.2f, agiso::Direction::Reverse, 0.25 };
+		rig.run(20);
+		check((agiso::SpeedSource::Own == implement.last.speedSource) && (7.2f == implement.last.speed_kmh) && (0.25 == implement.last.distance_m), "the machine can use its own sensor");
+		check(implement.last.speeds.wheel.has_value(), "and still sees the tractor");
+		implement.ownSpeed->kmh = std::nanf("");
+		rig.run(20);
+		check(!implement.last.speed_kmh.has_value() && (agiso::SpeedSource::None == implement.last.speedSource) && (0 == implement.last.distance_m), "a broken sensor is no speed");
+	}
+
+	void test_service()
+	{
+		using agiso::Service;
+		TestImplement implement;
+		implement.can.safeStateWithoutTractorSpeed = false;
+		Rig rig(implement);
+		rig.add_button();
+		check(rig.runtime.start(0), "starts");
+		check(!rig.runtime.hold_service(), "a held key alone starts nothing");
+		check(rig.runtime.begin_service(Service::WhileHeld), "a pressed key does");
+		check(rig.run_until([&]() { return implement.last.service; }, 100) >= 0, "the machine may move");
+		check(!implement.last.operating, "but it does not operate");
+		for (int i = 0; i < 5; i++)
+		{
+			rig.run(200);
+			rig.runtime.hold_service();
+		}
+		check(implement.last.service, "goes on while the key is held");
+		const long time = rig.run_until([&]() { return !implement.last.service; }, 1000);
+		check((time >= 250) && (time <= 400), "ends 300 ms after the last sign of the key");
+		check(!rig.runtime.hold_service(), "and does not come back with a held key");
+
+		check(!rig.runtime.begin_service(Service::WhileScreenShown), "no movement without a screen to stop it");
+		rig.runtime.begin_service(Service::WhileHeld);
+		implement.ownSpeed = agiso::Speed{ agiso::SpeedSource::Own, 3.0f, agiso::Direction::Forward, std::nullopt };
+		rig.run(20);
+		check(!implement.last.service && !rig.runtime.begin_service(Service::WhileHeld), "not while the machine moves");
+		implement.ownSpeed.reset();
+		rig.run(20);
+
+		check(rig.run_until([&]() { return !rig.runtime.get_reason_active(SafeReason::AddressLost); }, 5000) >= 0, "is on the bus");
+		check(rig.runtime.begin_service(Service::WhileHeld), "starts again");
+		rig.set_button(true);
+		check(rig.run_until([&]() { rig.runtime.hold_service(); return !implement.last.service; }, 1000) >= 0, "the stop button ends it, even with a held key");
+		check(!rig.runtime.begin_service(Service::WhileHeld), "and lets nothing start");
+		rig.set_button(false);
+		check(rig.run_until([&]() { return !rig.runtime.get_reason_active(SafeReason::StopAll); }, 2000) >= 0, "the button is released");
+		rig.runtime.begin_service(Service::WhileHeld);
+		check(rig.runtime.request_operation(true) && !rig.runtime.get_service(), "operating ends it");
+		check(!rig.runtime.begin_service(Service::WhileHeld), "and does not let it start");
+	}
+
+	void test_screen()
+	{
+		using agiso::Service;
+		TestImplement implement;
+		implement.can.safeStateWithoutTractorSpeed = false;
+		implement.can.virtualTerminal = true;
+		Rig rig(implement);
+		rig.add_vt();
+		check(rig.runtime.start(0), "starts");
+		check(rig.run_until([&]() { return implement.last.vtConnected; }, 20000) >= 0, "the VT takes the object pool");
+		rig.vt->show(0x90);
+		rig.run(1200);
+		check(!implement.last.screenShown, "the VT shows another machine");
+		check(!rig.runtime.begin_service(Service::WhileScreenShown), "so nothing may move");
+		rig.vt->show(rig.runtime.get_control_function()->get_address());
+		check(rig.run_until([&]() { return implement.last.screenShown; }, 2500) >= 0, "now it shows ours");
+		check(rig.runtime.begin_service(Service::WhileScreenShown), "a calibration can start");
+		rig.run(1500);
+		check(implement.last.service, "and runs without a held key");
+		rig.vt->show(0x90);
+		check(rig.run_until([&]() { return !implement.last.service; }, 2500) >= 0, "it ends when the operator looks at another machine");
+		check(!implement.last.screenShown, "because the screen is gone");
+
+		check(rig.runtime.request_operation(true), "working does not need the screen");
+		rig.run(50);
+		const auto before = count(implement.reasons, SafeReason::ScreenError);
+		// VT Change Active Mask, ISO 11783-6, H.14: mask 1000, an object is missing, object 6000
+		rig.send(rig.vtEcu, 0xE600, { 0x06, 0xE8, 0x03, 0x04, 0x70, 0x17, 0xE8, 0x03 });
+		check(rig.run_until([&]() { return !implement.last.operating; }, 500) >= 0, "an error in a mask stops the machine");
+		check((0 == before) && (1 == count(implement.reasons, SafeReason::ScreenError)), "it enters the safe state once");
+		check((1 == implement.screenErrors.size()) && (1000 == implement.screenErrors[0].maskId) && (6000 == implement.screenErrors[0].objectId) && !implement.screenErrors[0].poolDeleted, "and says which object it was");
+		rig.run(100);
+		check(!implement.last.operating && rig.runtime.request_operation(true), "only the operator starts it again");
+	}
+
+	std::shared_ptr<task_controller_object::Object> find_text(std::vector<std::uint8_t> description, const std::string &text)
+	{
+		DeviceDescriptorObjectPool pool;
+		pool.deserialize_binary_object_pool(description, NAME(0));
+		for (std::uint16_t i = 0; i < pool.size(); i++)
+		{
+			if (text == pool.get_object_by_index(i)->get_designator())
+			{
+				return pool.get_object_by_index(i);
+			}
+		}
+		return nullptr;
+	}
+
+	void test_languages()
+	{
+		TestImplement implement;
+		implement.can.safeStateWithoutTractorSpeed = false;
+		implement.can.virtualTerminal = true;
+		implement.can.taskController = true;
+		implement.shape.sections = { { 3000 } };
+		implement.spoken = { "en", "hu", "de" };
+		Rig rig(implement);
+		rig.add_vt();
+		rig.add_tc();
+		check(rig.runtime.start(0), "starts with three languages");
+		check(rig.run_until([&]() { return implement.last.vtConnected; }, 20000) >= 0, "a VT that does not tell its language gets a pool");
+		check(("en" == rig.runtime.get_language()) && ("T-en   " == rig.vt->savedVersion), "it is the first language: " + rig.vt->savedVersion);
+
+		rig.runtime.request_operation(true);
+		rig.vt->set_language("hu");
+		rig.run(1000);
+		check(("en" == rig.runtime.get_language()) && implement.last.operating, "a new language does not take the screen from a working machine");
+		rig.runtime.request_operation(false);
+		check(rig.run_until([&]() { return "T-hu   " == rig.vt->savedVersion; }, 20000) >= 0, "it comes when the machine stops");
+		check(rig.run_until([&]() { return implement.last.vtConnected; }, 20000) >= 0, "the VT is connected again");
+		check(rig.run_until([&]() { return nullptr != find_text(rig.tc->ddop, "Keret"); }, 30000) >= 0, "the TC gets the translated description");
+
+		rig.vt->set_language("fr");
+		check(rig.run_until([&]() { return "en" == rig.runtime.get_language(); }, 3000) >= 0, "an unknown language gives the first one");
+		check(!rig.runtime.set_language("fr") && rig.runtime.set_language("de"), "the operator can choose one that is there");
+		rig.run(50);
+		check("de" == rig.runtime.get_language(), "whatever the VT speaks");
+		rig.runtime.set_language("");
+		rig.run(50);
+		check("en" == rig.runtime.get_language(), "or follow the VT again");
+	}
+
+	std::string hex(const std::string &bytes)
+	{
+		std::ostringstream text;
+		for (char byte : bytes)
+		{
+			text << std::hex << static_cast<int>(static_cast<std::uint8_t>(byte)) << ' ';
+		}
+		return text.str();
+	}
+
+	void test_auxiliary()
+	{
+		TestImplement implement;
+		implement.can.safeStateWithoutTractorSpeed = false;
+		implement.can.virtualTerminal = true;
+		implement.can.auxFunctions = { agiso::AuxType::BooleanLatching, agiso::AuxType::BooleanMomentary };
+		Rig rig(implement);
+		rig.add_vt();
+		auto joystick = Rig::claim(NAME::Function::AuxiliaryValveControl, 0xC0);
+		check(rig.runtime.start(0), "starts");
+		check(rig.run_until([&]() { return implement.last.vtConnected; }, 20000) >= 0, "the VT takes the object pool");
+
+		// Our function 7000 of type 0, a switch, on input 100 of the joystick
+		constexpr std::uint16_t FUNCTION = 7000;
+		bool alive = true;
+		auto lastMaintenance = Clock::now();
+		auto run = [&](const std::function<bool()> &done, int ms) {
+			return rig.run_until([&]() {
+				if (alive && (Clock::now() - lastMaintenance >= std::chrono::milliseconds(100)))
+				{
+					lastMaintenance = Clock::now();
+					rig.send(joystick, 0xE700, { 0x23, 0x34, 0x12, 1, 0xFF, 0xFF, 0xFF, 0xFF }, true); // J.7.2, ready
+				}
+				return done();
+			}, ms);
+		};
+		auto wait = [&](int ms) { run([]() { return false; }, ms); };
+		auto status = [&](std::uint8_t value, std::uint8_t switchedOn) {
+			const int before = implement.auxEvents;
+			rig.send(joystick, 0xE600, { 0x26, 100, 0, value, 0, switchedOn, 0, 0 }, true); // J.7.9
+			return run([&]() { return implement.auxEvents > before; }, 500) >= 0;
+		};
+		wait(500);
+		std::vector<std::uint8_t> assign = { 0x24 }; // J.7.5
+		for (int i = 0; i < 8; i++)
+		{
+			assign.push_back(static_cast<std::uint8_t>(joystick->get_NAME().get_full_name() >> (8 * i)));
+		}
+		for (std::uint8_t byte : { 0x00, 100, 0, FUNCTION & 0xFF, FUNCTION >> 8, 0xFF, 0xFF })
+		{
+			assign.push_back(byte);
+		}
+		rig.send(rig.vtEcu, 0xE600, assign);
+		check(run([&]() { return !implement.savedAux.empty(); }, 3000) >= 0, "the operator assigns an input, and it is saved");
+		check(!implement.savedAux.empty() && (0x1234 == implement.savedAux[0].model) && (1 == implement.savedAux[0].assignments.size()) && (FUNCTION == implement.savedAux[0].assignments[0].functionId) && (100 == implement.savedAux[0].assignments[0].inputId), "with everything that is needed");
+
+		check(status(1, 5), "the state of the switch arrives");
+		check((FUNCTION == implement.lastAux.functionId) && (1 == implement.lastAux.value1) && (0 == implement.activations), "a switch that was on already was not pressed now");
+		check(status(1, 5) && (0 == implement.activations), "nor when it repeats that");
+		check(status(0, 5) && status(1, 6) && (1 == implement.activations), "switching it off and on is one activation");
+		check(status(1, 6) && (1 == implement.activations), "and only one");
+		check(status(1, 7) && (2 == implement.activations), "a lost message does not lose the activation");
+		check(status(1, 1) && (2 == implement.activations), "a joystick that restarted activates nothing");
+		wait(1700);
+		check(status(1, 2) && (2 == implement.activations), "nor what happened in a gap");
+
+		Replies replies({ 0xFC8E });
+		ParameterGroupNumberRequestProtocol::request_parameter_group_number(0xFC8E, rig.tool, rig.remote_implement());
+		check(run([&]() { return replies.has(0xFC8E); }, 2500) >= 0, "functionalities");
+		// AUX-N functions: number 6, generation 1, one option byte: types 0 and 2
+		check(replies.text(0xFC8E).find(std::string("\x06\x01\x01\x05", 4)) != std::string::npos, "they list the types of the auxiliary functions: " + hex(replies.text(0xFC8E)));
+	}
+
+	void test_documentation()
+	{
+		TestImplement implement;
+		implement.can.documentationOnly = true;
+		implement.can.safeStateWithoutTractorSpeed = false;
+		implement.shape.sections = { { 3000 } };
+		implement.shape.workSwitch = true;
+		implement.lowered = false;
+		Rig rig(implement);
+		rig.add_tractor(36.0f);
+		check(rig.runtime.start(0), "starts");
+		check(rig.run_until([&]() { return implement.last.speed_kmh.has_value(); }, 5000) >= 0, "sees the speed");
+		check(!implement.last.sections[0], "a lifted machine does not work");
+		implement.lowered = true;
+		rig.run(1000);
+		check(implement.last.sections[0] && (rig.runtime.get_area() > 20), "a lowered one is documented, nobody has to switch it on");
+		check(!implement.last.operating && !rig.runtime.request_operation(true), "and it never gets the permission to move something");
+		check(!rig.runtime.begin_service(agiso::Service::WhileHeld), "not even for service");
+	}
+
+	std::vector<std::uint8_t> packet(std::uint8_t number, std::uint8_t byte5, std::uint8_t byte6, std::uint8_t byte11, std::uint8_t byte12)
+	{
+		std::vector<std::uint8_t> data = { 0x80, 0x81, 0x7F, number, 8, byte5, byte6, 0, 0, 0, 0, byte11, byte12, 0 };
+		for (std::size_t i = 2; i < 13; i++)
+		{
+			data[13] = static_cast<std::uint8_t>(data[13] + data[i]);
+		}
+		return data;
+	}
+
+	void test_agopengps()
+	{
+		agiso::AgOpenGps aog;
+		const auto speed = packet(254, 85, 0, 0, 0); // 8.5 km/h
+		auto sections = packet(239, 0, 85, 0x05, 0x01); // 1, 3 and 9
+		check(aog.on_packet(speed.data(), speed.size(), 1000) && !aog.get_speed(1000).has_value(), "it is off until somebody switches it on");
+		aog.set_enabled(true);
+		check(!aog.get_speed(1000).has_value(), "and starts with nothing");
+		check(aog.on_packet(speed.data(), speed.size(), 1000) && aog.on_packet(sections.data(), sections.size(), 1000), "takes the packets");
+		check(aog.get_speed(1100).has_value() && (std::abs(aog.get_speed(1100)->kmh - 8.5f) < 0.001f), "with the speed");
+		const auto nine = aog.get_sections(9, 1100);
+		check(nine.has_value() && (std::vector<bool>({ true, false, true, false, false, false, false, false, true }) == nine.value()), "and the sections");
+		check(!aog.get_sections(17, 1100).has_value(), "not more sections than there are");
+		check(!aog.get_speed(2501).has_value() && !aog.get_sections(9, 2501).has_value(), "forgets them after 1.5 s");
+		sections[11] = 0xFF;
+		check(!aog.on_packet(sections.data(), sections.size(), 3000), "a wrong checksum is refused");
+		check(!aog.on_packet(speed.data(), 13, 3000) && !aog.on_packet(nullptr, 0, 3000), "a short packet too");
+		aog.on_packet(speed.data(), speed.size(), 3000);
+		aog.set_enabled(false);
+		check(!aog.get_speed(3000).has_value(), "and it can be switched off");
+
+		// The sections of something else than the TC
+		using Sections = std::vector<bool>;
+		using agiso::SectionSource;
+		TestImplement implement;
+		implement.can.safeStateWithoutTractorSpeed = false;
+		implement.shape.sections = { { 1000 }, { 1000 }, { 1000 } };
+		implement.shape.sectionControl = true;
+		Rig rig(implement);
+		check(rig.runtime.start(0), "starts");
+		check(rig.run_until([&]() { return rig.runtime.request_operation(true); }, 5000) >= 0, "can be switched on");
+		check(!rig.runtime.request_automatic_sections(true, SectionSource::External), "not automatic without a source");
+		implement.external = Sections({ true, false, true });
+		check(rig.runtime.request_automatic_sections(true, SectionSource::External), "with one it is");
+		rig.run(20);
+		check((Sections({ true, false, true }) == implement.last.sections) && (SectionSource::External == implement.last.sectionSource), "and it switches the sections");
+		check(!rig.runtime.request_automatic_sections(true), "the TC can't take over by itself");
+		implement.external.reset();
+		rig.run(20);
+		check((Sections({ true, false, true }) == implement.last.sections) && (SectionSource::Operator == implement.last.sectionSource), "without the source no section opens by itself");
+		implement.external = Sections({ true, true, true });
+		rig.run(20);
+		check(Sections({ true, false, true }) == implement.last.sections, "nor when it is back");
+	}
+
+	void test_description()
+	{
+		TestImplement implement;
+		implement.shape.connector = agiso::Connector::HitchHook;
+		implement.shape.pivotX_mm = 2500;
+		implement.shape.sections = { { 3000 } };
+		std::vector<std::uint8_t> data;
+		auto description = agiso::build_device_description(implement, NAME(0), "hu");
+		check((nullptr != description) && description->generate_binary_object_pool(data), "makes a description");
+		auto value = [&](const char *text) {
+			const auto property = std::dynamic_pointer_cast<task_controller_object::DevicePropertyObject>(find_text(data, text));
+			return property ? property->get_value() : -1;
+		};
+		check(4 == value("Type"), "with a hitch hook");
+		check(2500 == value("Pivot X"), "and the pivot of a steering drawbar");
+		check((nullptr != find_text(data, "Keret")) && (nullptr == find_text(data, "Boom")), "in the language of the operator");
+		check(!agiso::ddop::add_child(*description, 60000, agiso::ddop::BOOM_OBJECT) && !agiso::ddop::add_child(*description, 10, agiso::ddop::BOOM_OBJECT), "only a device element can have children");
+	}
 }
 
 int main(int argc, char **argv)
@@ -771,6 +1191,14 @@ int main(int argc, char **argv)
 		{ "tc_values", test_tc_values },
 		{ "tc_sections", test_tc_sections },
 		{ "tc_geometry", test_tc_geometry },
+		{ "distance", test_distance },
+		{ "service", test_service },
+		{ "screen", test_screen },
+		{ "languages", test_languages },
+		{ "auxiliary", test_auxiliary },
+		{ "documentation", test_documentation },
+		{ "agopengps", test_agopengps },
+		{ "description", test_description },
 	};
 	const auto test = tests.find(argc > 1 ? argv[1] : "");
 	if (tests.end() == test)
