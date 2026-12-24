@@ -52,6 +52,7 @@ namespace
 		{
 			last = in;
 			distance_m += in.distance_m;
+			time_s += in.elapsed_s;
 		}
 		std::vector<std::string> languages() const override { return spoken; }
 		agiso::ObjectPool object_pool(const std::string &language) const override
@@ -60,7 +61,8 @@ namespace
 			return withPool ? agiso::ObjectPool{ pool::DATA, sizeof(pool::DATA), "T-" + language } : agiso::ObjectPool();
 		}
 		std::string translate(const std::string &text, const std::string &language) const override { return ("hu" == language) && ("Boom" == text) ? "Keret" : text; }
-		std::optional<agiso::Speed> choose_speed(const agiso::SpeedSources &bus) override { return ownSpeed ? ownSpeed : Implement::choose_speed(bus); }
+		std::optional<agiso::Speed> own_speed() override { return ownSpeed; }
+		std::vector<agiso::SpeedSource> speed_order() const override { return order; }
 		std::optional<std::vector<bool>> external_sections() override { return external; }
 		void on_vt_screen_error(const agiso::VtScreenError &error) override { screenErrors.push_back(error); }
 		void on_aux_event(const agiso::AuxEvent &event) override
@@ -99,10 +101,11 @@ namespace
 		bool lowered = true;
 		std::vector<SafeReason> reasons;
 		agiso::Inputs last;
-		double distance_m = 0;
+		double distance_m = 0, time_s = 0; ///< sums of the ticks
 		bool withPool = true;
 		std::vector<std::string> spoken = { "en" };
 		std::optional<agiso::Speed> ownSpeed;
+		std::vector<agiso::SpeedSource> order = { agiso::SpeedSource::Own, agiso::SpeedSource::MachineSelected, agiso::SpeedSource::Ground, agiso::SpeedSource::Wheel };
 		std::optional<std::vector<bool>> external;
 		std::vector<agiso::VtScreenError> screenErrors;
 		std::vector<agiso::AuxDevice> savedAux;
@@ -865,12 +868,25 @@ namespace
 		};
 		run_raw(0xE8, 0x03, 400); // 1000 mm/s
 		check(agiso::Direction::Unknown == implement.last.direction, "no direction is not forward");
-		implement.distance_m = 0;
-		auto begin = Clock::now();
+		implement.distance_m = implement.time_s = 0;
 		run_raw(0xE8, 0x03, 1000);
-		double expected = std::chrono::duration<double>(Clock::now() - begin).count();
+		const double expected = implement.time_s; // at 1 m/s
 		check(std::abs(implement.distance_m - expected) < 0.05, "without a counter it comes from the speed: " + std::to_string(implement.distance_m) + " of " + std::to_string(expected));
 
+		bool always = true;
+		for (int i = 0; i < 5; i++)
+		{
+			// 2 Hz, and the third one is lost
+			if (2 != i)
+			{
+				run_raw(0xE8, 0x03, 100);
+			}
+			always = always && (rig.run_until([&]() { return !implement.last.speed_kmh.has_value(); }, (2 != i) ? 400 : 500) < 0);
+		}
+		check(always, "2 messages per second are enough, even if one is lost");
+		rig.run(1300);
+		check(!implement.last.speed_kmh.has_value(), "a longer one is no speed");
+		run_raw(0xE8, 0x03, 200);
 		run_raw(0xFF, 0xFF, 400);
 		check(!implement.last.speed_kmh.has_value() && !implement.last.speeds.wheel, "a tractor that does not know its speed is not a standing one");
 		run_raw(0xFF, 0xFF, 2500);
@@ -883,7 +899,54 @@ namespace
 		check(implement.last.speeds.wheel.has_value(), "and still sees the tractor");
 		implement.ownSpeed->kmh = std::nanf("");
 		rig.run(20);
-		check(!implement.last.speed_kmh.has_value() && (agiso::SpeedSource::None == implement.last.speedSource) && (0 == implement.last.distance_m), "a broken sensor is no speed");
+		check((agiso::SpeedSource::Wheel == implement.last.speedSource) && (3.6f == implement.last.speed_kmh), "a broken sensor leaves it to the next one in the order");
+		implement.order = { agiso::SpeedSource::Own };
+		rig.run(20);
+		check(!implement.last.speed_kmh.has_value() && (agiso::SpeedSource::None == implement.last.speedSource) && (0 == implement.last.distance_m), "one that is not in the order is not used");
+		implement.ownSpeed->kmh = 7.2f;
+		implement.order = { agiso::SpeedSource::Wheel, agiso::SpeedSource::Own };
+		rig.run(20);
+		check(agiso::SpeedSource::Wheel == implement.last.speedSource, "the order can change while it runs");
+		rig.run(1400);
+		check(agiso::SpeedSource::Own == implement.last.speedSource, "without the first one the second takes over");
+		run_raw(0xE8, 0x03, 200);
+		check(agiso::SpeedSource::Wheel == implement.last.speedSource, "until the first one is back");
+	}
+
+	void test_simulation()
+	{
+		TestImplement implement;
+		implement.shape.sections = { { 3000 } };
+		Rig rig(implement);
+		check(rig.runtime.start(0), "starts");
+		check(!rig.runtime.simulate_speed(-1.0f) && !rig.runtime.simulate_speed(51.0f) && !rig.runtime.simulate_speed(std::nanf("")), "refuses a speed that makes no sense");
+		check(rig.runtime.simulate_speed(36.0f), "can be switched on without a tractor");
+		check(rig.run_until([&]() { return rig.runtime.request_operation(true); }, 5000) >= 0, "and START works");
+		implement.distance_m = implement.time_s = 0;
+		rig.run(1000);
+		check((36.0f == implement.last.speed_kmh) && (agiso::SpeedSource::Simulated == implement.last.speedSource) && implement.last.sections[0], "the machine works at that speed");
+		check((implement.time_s > 0.9) && (std::abs(implement.distance_m - 10.0 * implement.time_s) < 0.01), "and distance");
+		check(0 == rig.runtime.get_area(), "but it is not counted as work");
+
+		rig.add_tractor(0.0f);
+		check(rig.run_until([&]() { return implement.last.speeds.wheel.has_value(); }, 5000) >= 0, "a standing tractor comes to the bus");
+		check((36.0f == implement.last.speed_kmh) && implement.last.operating, "the simulated speed stays");
+		check(rig.runtime.simulate_speed(18.0f), "it can be changed while working");
+		rig.run(20);
+		check(18.0f == implement.last.speed_kmh, "at once");
+
+		rig.tractor->wheelBasedSpeedTransmitData.set_machine_speed(1000); // 3.6 km/h
+		check(rig.run_until([&]() { return !implement.last.operating; }, 1000) >= 0, "when the tractor moves the machine stops");
+		check(!rig.runtime.get_simulated_speed().has_value() && (agiso::SpeedSource::Wheel == implement.last.speedSource), "and the real speed is back");
+		check(!rig.runtime.simulate_speed(10.0f), "it can't be switched on while moving");
+		check(rig.runtime.request_operation(true), "normal work can start");
+		rig.tractor->wheelBasedSpeedTransmitData.set_machine_speed(0);
+		rig.run(500);
+		check(!rig.runtime.simulate_speed(10.0f), "nor in the middle of the work");
+		rig.runtime.request_operation(false);
+		check(rig.runtime.simulate_speed(10.0f) && rig.runtime.simulate_speed(std::nullopt), "on and off");
+		rig.run(20);
+		check(agiso::SpeedSource::Wheel == implement.last.speedSource, "off is off");
 	}
 
 	void test_service()
@@ -1241,6 +1304,7 @@ int main(int argc, char **argv)
 		{ "tc_sections", test_tc_sections },
 		{ "tc_geometry", test_tc_geometry },
 		{ "distance", test_distance },
+		{ "simulation", test_simulation },
 		{ "service", test_service },
 		{ "screen", test_screen },
 		{ "languages", test_languages },

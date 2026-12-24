@@ -15,7 +15,7 @@ One class, made from [`agiso::Implement`](include/agiso_implement/implement.hpp)
 | With a Virtual Terminal | `object_pool()`, `on_vt_event()`, `on_vt_connected()` |
 | For your own values in the TC | `extend_ddop()`, `tc_read()`, `tc_write()` |
 | With a joystick (AUX-N) | `on_aux_event()`, `load_aux_assignments()`, `save_aux_assignments()` |
-| With your own speed sensor | `choose_speed()` |
+| With your own speed sensor, or order of the speed sources | `own_speed()`, `speed_order()` |
 | With more than one language | `languages()`, `translate()` |
 
 What is missing does not compile, or `start()` refuses it and says what it is.
@@ -28,6 +28,7 @@ What is missing does not compile, or `start()` refuses it and says what it is.
 - **Section control:** the operator, the work switch and the TC decided into one `in.sections`
 - **Area counter**
 - **Speed, direction and distance** with their source, from the tractor or from your own sensor
+- **Simulated speed** to test a real machine on the spot, `simulate_speed()`
 - **Languages:** the pool and the device description follow the VT, as many languages as you have
 - **AUX-N:** the assignments, and a clear "it was activated just now"
 - **Safe state** when the VT, the tractor or the address is lost, and with the *Stop all implement operations* button. An error in a mask stops the machine too
@@ -39,6 +40,22 @@ What is missing does not compile, or `start()` refuses it and says what it is.
 1. **Nothing moves unless `in.operating` or `in.service` is true.** The first is for work, the second for a calibration or test run on the standing machine. Both are off after the start and go off with every reason for the safe state.
 2. **Only the operator switches it on**, with `request_operation(true)` or `begin_service()` from a key, or by lowering a machine with a ground drive. A connection that comes back, a released stop button or the TC never does.
 
+## Try it without a machine
+
+The template is also a virtual implement, 12 m wide with four sections. For Windows it is in the [releases](https://github.com/gunicsba/AgIsoImplementBase/releases).
+
+1. Start a CANlink hub, and a terminal such as AgIsoVirtualTerminal on the same bus.
+2. Start `TemplateMachine.exe --speed 10`, or `demo.bat` from the zip.
+3. Press START on the terminal. The program prints when a section opens or closes.
+
+| Option | |
+|---|---|
+| `127.0.0.1:30002` | The hub or adapter |
+| `--speed 10` | Works on the spot as if it moved at 10 km/h, also with a standing tractor on the bus. Ends when the tractor moves. Without it START needs a tractor speed, as on a real machine |
+| `--id 2` | For a second machine on the same bus |
+
+Keys: `W` lifts and lowers the machine, `S` switches the simulated speed on and off, `+` and `-` change it, `Q` quits.
+
 ## Start a new machine
 
 Copy [`template/`](template), and go through every `CHANGE:` in it. The template has four sections, a work switch and a rate.
@@ -49,7 +66,7 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release -j 8
 ```
 
-`TemplateMachine 127.0.0.1:30002` runs it on a CANlink hub or adapter. It has a small screen of its own, and prints when a section opens or closes. START needs a speed from a tractor, real or simulated. After a change in `template/tools/make_pool.py` run it to make the screen again.
+After a change in `template/tools/make_pool.py` run it to make the screen again.
 
 On an ECU, call `ImplementRuntime::update()` from one task, every 50 ms or more often, after `CANHardwareInterface::start()`.
 

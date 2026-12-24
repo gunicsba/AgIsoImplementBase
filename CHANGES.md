@@ -18,6 +18,36 @@ Rules that hold in every version, also when a build error seems to ask for somet
 - Do not switch on a capability that the machine has not finished.
 - The comments in `include/agiso_implement/implement.hpp` are the reference. If this list says something else, they are right.
 
+## 0.3.0
+
+From 0.2.0, commit `3d4d0f9c40abff7b509e4d93b58c0a4788728bdf`. The AgIsoStack++ version is the same.
+
+### Must change
+
+| Search for | Do |
+|---|---|
+| `switch` over `agiso::SpeedSource` | Add `SpeedSource::Simulated`. |
+
+### Behaves differently
+
+- **A gap in the speed messages of up to 1.2 s keeps the last speed,** so 2 messages per second are enough, even if one gets lost. In 0.2.0 `in.speed_kmh` was empty after 300 ms, so the metering could stutter. `TractorLost` still comes 1.5 s after the last speed. If the machine filters such gaps itself, that can go.
+
+### Can change
+
+**An order of the speed sources.** Return it from `speed_order()`, best with a setting for the operator, for example `{ Own, Ground, Gps, Wheel }`. The first one with a valid speed is used. Return the sensor of the machine or AgOpenGPS from `own_speed()`. An override of `choose_speed()` that only tries the sources one after the other can go, but it still works.
+
+**Simulated speed, to test a machine on the spot.** `runtime.simulate_speed(10.0f)` makes the machine work as if it moved at 10 km/h, whatever speed is on the bus. `simulate_speed(std::nullopt)` switches it off.
+
+- Offer it in the service menu, the web page or the PC program of the machine, with an input for the speed. It returns false while the machine moves or operates, tell that to the operator.
+- The outputs work for real: seed, liquid or potatoes come out. Say so next to the key.
+- Show it on the main screen while `in.speedSource == agiso::SpeedSource::Simulated`.
+- Take the speed from `in.speed_kmh` and `in.distance_m` everywhere. A part that reads the bus or a sensor by itself does not see the simulation.
+- Do not save it and do not switch it on at the start. It ends by itself above 1 km/h of real speed, and switches `operating` off.
+- The area counter of the base stands meanwhile. If the machine has counters of its own, do the same with them.
+- A simulation that the machine already has can be replaced with this one.
+
+`template/main_pc.cpp` has it as an option and as keys, and there is an exe of the template in the releases.
+
 ## 0.2.0
 
 From 0.1.0, commit `9be1820303571cc7cd0953d025d4ff249555f408`. The AgIsoStack++ version is the same, `7518c62923f8c50c0eab045ce35b8e454d04ac15`.

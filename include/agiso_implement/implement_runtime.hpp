@@ -70,6 +70,16 @@ namespace agiso
 		bool get_service() const { return service; }
 
 		bool get_operating() const { return operating; }
+
+		/// @brief The operator tests the machine on the spot: it works as if it moved at this speed.
+		/// @details It is used instead of the speed on the bus, and START works without a tractor too. Everything else that stops
+		/// the machine still does. The area is not counted. It is off after start(), so don't save it, and it ends by itself,
+		/// together with operating, when the tractor or the sensor of the machine reports more than 1 km/h.
+		/// @attention The machine really doses while it stands. Offer it in a service menu, never switch it on without the operator.
+		/// @param[in] kmh 0 to 50, or empty to switch it off
+		/// @returns false if it can't be switched on: the machine moves or is operating. The value can change while operating
+		bool simulate_speed(std::optional<float> kmh);
+		std::optional<float> get_simulated_speed() const { return simulatedSpeed_kmh; }
 		bool get_reason_active(SafeReason reason) const;
 
 		/// @brief The operator switches one section on or off. All are on after start().
@@ -165,6 +175,7 @@ namespace agiso
 		void set_reason(SafeReason reason, bool active);
 		SpeedSources read_speeds();
 		void read_speed(Inputs &in);
+		bool get_moving(const SpeedSources &speeds) const;
 
 		Implement &implement;
 		Capabilities capabilities;
@@ -211,7 +222,9 @@ namespace agiso
 		std::uint32_t serviceHeld_ms = 0;
 		SpeedMessage machineSelectedMessage, groundMessage, wheelMessage; ///< protected by eventsMutex
 		DistanceCounter machineSelectedDistance, groundDistance, wheelDistance;
-		float currentSpeed_kmh = 0;
+		float currentSpeed_kmh = 0; ///< the real one
+		std::optional<float> simulatedSpeed_kmh;
+		SpeedSources lastSpeeds;
 		SectionSource sectionSource = SectionSource::Operator;
 		Service serviceMode = Service::WhileHeld;
 		std::optional<std::uint32_t> lifted_ms; ///< since when the machine is lifted

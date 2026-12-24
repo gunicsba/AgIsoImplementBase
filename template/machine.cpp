@@ -138,6 +138,10 @@ void Machine::show(const agiso::Inputs &in)
 	{
 		state = "NO TRACTOR SPEED";
 	}
+	else if (agiso::SpeedSource::Simulated == in.speedSource)
+	{
+		state += " (SIMULATED)";
+	}
 	// Only what changed, and only remembered when it was sent
 	if ((state != shownState) && runtime->get_vt()->send_change_string_value(pool::STR_STATE, state))
 	{

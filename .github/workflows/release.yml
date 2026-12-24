@@ -1,0 +1,27 @@
+name: Release
+# Adds the virtual implement for Windows to a release
+on:
+  release:
+    types: [published]
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: cmake -S . -B build -Wno-dev
+      - run: cmake --build build --config Release --parallel 4 --target TemplateMachine
+      - run: |
+          mkdir package
+          cp build/Release/TemplateMachine.exe template/demo.bat README.md package/
+          cp LICENSE package/LICENSE.txt
+          cp build/_deps/agisostack-src/LICENSE package/LICENSE-AgIsoStack.txt
+          cd package && 7z a "../TemplateMachine-$TAG-windows.zip" .
+      - run: gh release upload "$TAG" "TemplateMachine-$TAG-windows.zip"

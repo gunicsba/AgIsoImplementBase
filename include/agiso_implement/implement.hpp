@@ -188,7 +188,8 @@ namespace agiso
 		Ground, ///< Radar
 		Wheel, ///< Wheels of the tractor
 		Gps, ///< NMEA 2000 speed over ground
-		Own ///< Not from the bus: a sensor of the machine, AgOpenGPS...
+		Own, ///< Not from the bus: a sensor of the machine, AgOpenGPS...
+		Simulated ///< ImplementRuntime::simulate_speed(). Show it to the operator
 	};
 
 	enum class Direction : std::uint8_t
@@ -207,10 +208,31 @@ namespace agiso
 		std::optional<double> distance_m;
 	};
 
-	/// @brief Every speed on the bus. Empty: nobody sends it, or the sender reports an error
+	/// @brief Every speed there is. Empty: nobody sends it, or the sender reports an error
 	struct SpeedSources
 	{
 		std::optional<Speed> machineSelected, ground, wheel, gps;
+		std::optional<Speed> own; ///< Implement::own_speed()
+
+		const std::optional<Speed> &get(SpeedSource source) const
+		{
+			static const std::optional<Speed> NONE;
+			switch (source)
+			{
+				case SpeedSource::MachineSelected:
+					return machineSelected;
+				case SpeedSource::Ground:
+					return ground;
+				case SpeedSource::Wheel:
+					return wheel;
+				case SpeedSource::Gps:
+					return gps;
+				case SpeedSource::Own:
+					return own;
+				default:
+					return NONE;
+			}
+		}
 	};
 
 	/// @brief Who switches the sections
@@ -243,7 +265,7 @@ namespace agiso
 		/// Travelled since the previous tick(), always positive. From the distance counter of the source, which the base
 		/// follows over its overflow and restart. It comes in steps, because the bus sends it only every 100 ms.
 		double distance_m = 0;
-		SpeedSources speeds; ///< All that is on the bus
+		SpeedSources speeds; ///< All of them, also those that are not used now
 		bool vtConnected = false;
 		bool screenShown = false; ///< The VT shows the data mask of this machine now, so its keys are within reach
 		bool tcConnected = false; ///< When it goes off: back to the operator's own rate
@@ -343,14 +365,31 @@ namespace agiso
 		/// @brief The ECU got an address. Save it and return it as Identity::preferredAddress after a restart.
 		virtual void on_address_claimed(std::uint8_t address) { static_cast<void>(address); }
 
-		/// @brief The speed and distance the machine works with. The default is the one from the tractor.
-		/// @details Override it for a wheel sensor on the machine, GPS or AgOpenGPS (see agopengps.hpp). The area is
-		/// counted from it. Set Capabilities::safeStateWithoutTractorSpeed to false if the tractor does not have to send one.
-		/// Called once before every tick().
-		/// @returns One of the bus, or your own with SpeedSource::Own. Empty when there is no valid speed
-		virtual std::optional<Speed> choose_speed(const SpeedSources &bus)
+		/// @brief A speed that does not come from the bus: a wheel sensor on the machine, AgOpenGPS (see agopengps.hpp)...
+		/// @details Called once before every tick(). It is used only if SpeedSource::Own is in speed_order().
+		/// @returns Empty when there is no valid speed
+		virtual std::optional<Speed> own_speed() { return std::nullopt; }
+
+		/// @brief Your order of the speed sources. The first one that has a valid speed now is used, so the rest are the spare ones.
+		/// @details It can come from a setting and change at any time. A source that is not in it is never used. The sources differ
+		/// a little, so the rate can change a little when one takes over: show Inputs::speedSource to the operator. Set
+		/// Capabilities::safeStateWithoutTractorSpeed to false if the tractor does not have to send a speed.
+		virtual std::vector<SpeedSource> speed_order() const { return { SpeedSource::MachineSelected, SpeedSource::Ground, SpeedSource::Wheel }; }
+
+		/// @brief The speed and distance the machine works with, the area is counted from it. The default follows speed_order().
+		/// @details Override it only if an order is not enough, e.g. to compare two sources. Called once before every tick().
+		/// @returns One of them, or another one with SpeedSource::Own. Empty when there is no valid speed
+		virtual std::optional<Speed> choose_speed(const SpeedSources &speeds)
 		{
-			return bus.machineSelected ? bus.machineSelected : (bus.ground ? bus.ground : bus.wheel);
+			for (const SpeedSource source : speed_order())
+			{
+				const std::optional<Speed> &speed = speeds.get(source);
+				if (speed.has_value())
+				{
+					return speed;
+				}
+			}
+			return std::nullopt;
 		}
 
 		// --- Languages ---

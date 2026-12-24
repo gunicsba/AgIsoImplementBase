@@ -27,19 +27,21 @@ namespace agiso
 		constexpr std::size_t SECTIONS_PER_GROUP = 16; // in one condensed work state, two bits each
 		constexpr std::uint16_t ACTUAL_SECTIONS = static_cast<std::uint16_t>(DataDescriptionIndex::ActualCondensedWorkState1_16);
 		constexpr std::uint16_t SETPOINT_SECTIONS = static_cast<std::uint16_t>(DataDescriptionIndex::SetpointCondensedWorkState1_16);
-		constexpr std::uint32_t SPEED_TIMEOUT_MS = 300; // they come every 100 ms
+		constexpr std::uint32_t SPEED_TIMEOUT_MS = 1200; // 2 messages per second are enough, and one of them can get lost. The standard has 10
 		constexpr std::uint32_t MAX_VALID_SPEED = 0xFAFF; // above it: error or not available
 		constexpr float MM_PER_S_TO_KMH = 0.0036f;
 		constexpr std::uint32_t DISTANCE_MODULUS = 0xFB000000; // ISO 11783-7: goes on from 0 after 4 211 081 215 mm
 		constexpr double MAX_DISTANCE_STEP_M = 50.0; // more than this at once is a restarted counter, not a distance
 		constexpr std::uint32_t SERVICE_HOLD_MS = 300; // ISO 11783-6, H.2 and J.7.9: a held key counts as released after it
 		constexpr std::uint32_t MIN_LIFTED_MS = 500; // shorter is a bouncing or broken work switch, not the operator
+		constexpr float SIMULATION_MAX_SPEED_KMH = 50.0f;
+		constexpr float SIMULATION_MAX_REAL_SPEED_KMH = 1.0f; // faster is not a test on the spot any more
 		constexpr float SERVICE_MAX_SPEED_KMH = 0.5f; // a standing machine can still report a little
 		constexpr std::uint32_t AUX_REPEAT_MS = 1500; // the state comes once per second, ISO 11783-6, J.7.9
 		constexpr std::uint16_t MAX_AUX_ACTIVATIONS = 20; // more at once is a restarted counter
 		constexpr std::uint32_t LANGUAGE_WAIT_MS = 3000; // for the answer of a VT that is there
 		constexpr std::uint32_t NO_VT_WAIT_MS = 10000; // for a VT at all, then the TC gets the first language
-		constexpr std::uint32_t TRACTOR_TIMEOUT_MS = 1500; // the speed comes every 100 ms, a few lost ones must not stop the machine
+		constexpr std::int32_t TRACTOR_TIMEOUT_MS = 1500; // the speed comes every 100 ms, a few lost ones must not stop the machine
 
 		std::uint16_t number(DataDescriptionIndex ddi)
 		{
@@ -278,6 +280,8 @@ namespace agiso
 			lifted_ms.reset();
 			screenShown = false;
 			currentSpeed_kmh = 0;
+			simulatedSpeed_kmh.reset();
+			lastSpeeds = SpeedSources();
 			machineSelectedDistance.last.reset();
 			groundDistance.last.reset();
 			wheelDistance.last.reset();
@@ -647,7 +651,7 @@ namespace agiso
 		stopButton->update();
 		gpsMessages->update();
 		read_speed(in);
-		if (in.speeds.machineSelected || in.speeds.ground || in.speeds.wheel)
+		if (simulatedSpeed_kmh.has_value())
 		{
 			lastSpeed_ms = now_ms;
 			speedSeen = true;
@@ -686,7 +690,8 @@ namespace agiso
 		set_reason(SafeReason::ScreenError, false);
 		set_reason(SafeReason::AddressLost, !ecu->get_address_valid());
 		set_reason(SafeReason::VtLost, capabilities.virtualTerminal && !vtConnected);
-		set_reason(SafeReason::TractorLost, capabilities.safeStateWithoutTractorSpeed && (!speedSeen || (now_ms - lastSpeed_ms > TRACTOR_TIMEOUT_MS)));
+		// Signed, because a message can come after now_ms was read
+		set_reason(SafeReason::TractorLost, capabilities.safeStateWithoutTractorSpeed && (!speedSeen || (static_cast<std::int32_t>(now_ms - lastSpeed_ms) > TRACTOR_TIMEOUT_MS)));
 
 		// 2. The rest of the bus
 		diagnostics->update();
@@ -788,7 +793,8 @@ namespace agiso
 			width_mm += workingSections[i] ? geometry.sections[i].width_mm : 0;
 		}
 		in.sections = workingSections;
-		area_m2 += static_cast<double>(in.speed_kmh.value_or(0.0f)) / 3.6 * in.elapsed_s * width_mm / 1000.0;
+		const bool counts = SpeedSource::Simulated != in.speedSource; // a test is no work
+		area_m2 += !counts ? 0.0 : static_cast<double>(in.speed_kmh.value_or(0.0f)) / 3.6 * in.elapsed_s * width_mm / 1000.0;
 
 		if (before != workingSections)
 		{
@@ -1033,12 +1039,15 @@ namespace agiso
 			ground = groundMessage;
 			wheel = wheelMessage;
 		}
-		auto read = [](const SpeedMessage &message, SpeedSource source, DistanceCounter &counter) -> std::optional<Speed> {
+		auto read = [this](const SpeedMessage &message, SpeedSource source, DistanceCounter &counter) -> std::optional<Speed> {
 			if (!message.received || (message.speed_mm_s > MAX_VALID_SPEED) || SystemTiming::time_expired_ms(message.time_ms, SPEED_TIMEOUT_MS))
 			{
 				counter.last.reset();
 				return std::nullopt;
 			}
+			// The time of the message and not now, or the tractor would be lost later than TRACTOR_TIMEOUT_MS
+			lastSpeed_ms = (!speedSeen || (static_cast<std::int32_t>(message.time_ms - lastSpeed_ms) > 0)) ? message.time_ms : lastSpeed_ms;
+			speedSeen = true;
 			Speed speed;
 			speed.source = source;
 			speed.kmh = static_cast<float>(message.speed_mm_s) * MM_PER_S_TO_KMH;
@@ -1090,6 +1099,12 @@ namespace agiso
 	void ImplementRuntime::read_speed(Inputs &in)
 	{
 		in.speeds = read_speeds();
+		in.speeds.own = implement.own_speed();
+		if (in.speeds.own.has_value() && (!std::isfinite(in.speeds.own->kmh) || (in.speeds.own->kmh < 0.0f)))
+		{
+			in.speeds.own.reset(); // broken, so the next one in the order is used
+		}
+		lastSpeeds = in.speeds;
 		const auto speed = implement.choose_speed(in.speeds);
 		currentSpeed_kmh = 0;
 		if (speed.has_value() && std::isfinite(speed->kmh) && (speed->kmh >= 0.0f))
@@ -1100,6 +1115,44 @@ namespace agiso
 			in.direction = speed->direction;
 			in.distance_m = speed->distance_m.value_or(static_cast<double>(speed->kmh) / 3.6 * in.elapsed_s);
 		}
+		if (!simulatedSpeed_kmh.has_value())
+		{
+			return;
+		}
+		if (get_moving(in.speeds))
+		{
+			simulatedSpeed_kmh.reset();
+			operating = false; // it was a test on the spot, the work in the field needs a START of its own
+			return;
+		}
+		in.speed_kmh = simulatedSpeed_kmh;
+		in.speedSource = SpeedSource::Simulated;
+		in.direction = Direction::Forward;
+		in.distance_m = static_cast<double>(simulatedSpeed_kmh.value()) / 3.6 * in.elapsed_s;
+	}
+
+	bool ImplementRuntime::get_moving(const SpeedSources &speeds) const
+	{
+		// Not only the chosen one: a wheel sensor of the machine can be broken. GPS drifts on a standing machine, so it does not count
+		const auto moving = [](const std::optional<Speed> &speed) { return speed.has_value() && (speed->kmh > SIMULATION_MAX_REAL_SPEED_KMH); };
+		return (currentSpeed_kmh > SIMULATION_MAX_REAL_SPEED_KMH) || moving(speeds.machineSelected) || moving(speeds.ground) || moving(speeds.wheel) || moving(speeds.own);
+	}
+
+	bool ImplementRuntime::simulate_speed(std::optional<float> kmh)
+	{
+		if (!kmh.has_value())
+		{
+			simulatedSpeed_kmh.reset();
+			return true;
+		}
+		const bool valid = std::isfinite(kmh.value()) && (kmh.value() >= 0.0f) && (kmh.value() <= SIMULATION_MAX_SPEED_KMH);
+		const bool canStart = simulatedSpeed_kmh.has_value() || (!operating && !get_moving(lastSpeeds));
+		if (!started || !valid || !canStart)
+		{
+			return false;
+		}
+		simulatedSpeed_kmh = kmh;
+		return true;
 	}
 
 	void ImplementRuntime::queue_aux(const VirtualTerminalClient::AuxiliaryFunctionEvent &event)
