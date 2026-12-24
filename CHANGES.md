@@ -13,7 +13,7 @@ This list is written for the AI agent (or the person) that moves a machine to a 
 Rules that hold in every version, also when a build error seems to ask for something else:
 
 - Drive outputs only while `Inputs::operating` or `Inputs::service` is true.
-- Call `request_operation(true)` and `begin_service()` only from something the operator has just done. Never from a reconnect, a TC value, a timer or a repeated "still held" message.
+- Call `request_operation(true)` and `begin_service()` only from something the operator has just done. Never from a reconnect, a TC value, a timer or a repeated "still held" message. With `Capabilities::groundDrive` the base does it itself when the machine is lowered.
 - Do not weaken `enter_safe_state()` to make a test pass.
 - Do not switch on a capability that the machine has not finished.
 - The comments in `include/agiso_implement/implement.hpp` are the reference. If this list says something else, they are right.
@@ -59,7 +59,8 @@ Each one replaces code that machines had to write for themselves. The first colu
 | a joystick (AUX-N) | `Capabilities::auxFunctions`, `on_aux_event()`, `load_aux_assignments()`, `save_aux_assignments()`. Start or toggle with `event.activated`, never with `value1`. |
 | sections switched by AgOpenGPS over the network | `external_sections()`, and `request_automatic_sections(true, SectionSource::External)`. |
 | AgOpenGPS packets over UDP | `agiso_implement/agopengps.hpp`. It is **off** until `set_enabled(true)`, so make it a setting of the machine. Nothing in the base uses it. Keep it in one place, because it will go away one day. |
-| a ground drive, where the ECU moves nothing | `Capabilities::documentationOnly`. Sections and area follow the work switch without a START key. `operating` and `service` are never on, so it is **not** for a machine that also drives a clutch or a section valve. |
+| a ground drive: no motor, but clutches or section valves | `Capabilities::groundDrive`. Lowering the machine switches `operating` on, so remove any START key or "always on" code for this drive. `in.sections` drives the clutches. After the safe state the operator lifts the machine for at least 0.5 s and lowers it again. If the drive is a setting of the machine, return it from `capabilities()` and restart the runtime when it changes. |
+| no outputs at all, it only reports | `Capabilities::documentationOnly`. Sections and area follow the work switch, `operating` and `service` are never on. |
 | a hitch hook, clevis, Piton and so on, or a steering drawbar | More `Connector` values, and `Geometry::pivotX_mm`. |
 
 #### Movement on a standing machine

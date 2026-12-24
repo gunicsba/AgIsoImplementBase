@@ -14,6 +14,7 @@ The sources are the ISO 11783 parts. **The AEF guidelines have not been gone thr
 | New connection to a TC that was silent for 6 s | ISO 11783-10:2015, 6.6.3 | `tc_sections` |
 | Safe state when the communication with the tractor is lost, no unexpected start | ISO 11783-9:2012, 4.7 | `tractor_loss`, `vt_loss`, `stop_button` |
 | *Stop all implement operations* | PGN 0xFD02 | `stop_button` |
+| With a ground drive only a new lowering starts the work again after the safe state | Our choice, from ISO 11783-9:2012, 4.7 | `ground_drive` |
 | Stop after an error in a mask | Our choice, the message is in ISO 11783-6:2018, H.14, H.16 | `screen` |
 | A held key counts as released after 300 ms | ISO 11783-6:2018, H.2, J.7.9 | `service` |
 | A speed that is an error or not available is not 0 km/h | Our choice | `distance` |

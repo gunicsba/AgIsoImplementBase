@@ -37,7 +37,7 @@ What is missing does not compile, or `start()` refuses it and says what it is.
 ## Two rules
 
 1. **Nothing moves unless `in.operating` or `in.service` is true.** The first is for work, the second for a calibration or test run on the standing machine. Both are off after the start and go off with every reason for the safe state.
-2. **Only the operator switches it on**, with `request_operation(true)` or `begin_service()` from a key. A connection that comes back, a released stop button or the TC never does.
+2. **Only the operator switches it on**, with `request_operation(true)` or `begin_service()` from a key, or by lowering a machine with a ground drive. A connection that comes back, a released stop button or the TC never does.
 
 ## Start a new machine
 

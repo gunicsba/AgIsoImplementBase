@@ -36,7 +36,7 @@ target_include_directories(ImplementTests PRIVATE template src)
 target_link_libraries(ImplementTests PRIVATE AgIsoImplementBase)
 # Each test is a process of its own with its own virtual bus, so they can run side by side: ctest -j 8
 foreach(test contract diagnostics faults vt_loss stop_button tractor_loss sections tc_values tc_sections tc_geometry
-             distance service screen languages auxiliary documentation agopengps description)
+             distance service screen languages auxiliary documentation ground_drive agopengps description)
   add_test(NAME ${test} COMMAND ImplementTests ${test})
   set_tests_properties(${test} PROPERTIES TIMEOUT 60)
 endforeach()

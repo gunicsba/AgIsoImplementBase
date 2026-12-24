@@ -482,6 +482,7 @@ namespace
 			{ "language", [](TestImplement &i) { i.spoken.clear(); } },
 			{ "language of two letters", [](TestImplement &i) { i.spoken = { "eng" }; } },
 			{ "VT for the auxiliary functions", [](TestImplement &i) { i.can.auxFunctions = { agiso::AuxType::BooleanMomentary }; } },
+			{ "Geometry::workSwitch, because of Capabilities::groundDrive", [](TestImplement &i) { i.can.groundDrive = true; } },
 			{ "machine that only documents", [](TestImplement &i) { i.can.documentationOnly = true; i.can.rateChannels = 1; } },
 			{ "section width", [](TestImplement &i) { i.shape.sections.resize(2); } },
 		};
@@ -1103,6 +1104,54 @@ namespace
 		check(!rig.runtime.begin_service(agiso::Service::WhileHeld), "not even for service");
 	}
 
+	void test_ground_drive()
+	{
+		using Sections = std::vector<bool>;
+		TestImplement implement;
+		implement.can.groundDrive = true;
+		implement.can.safeStateWithoutTractorSpeed = false;
+		implement.shape.sections = { { 1500 }, { 1500 } };
+		implement.shape.sectionControl = true;
+		implement.shape.workSwitch = true;
+		implement.lowered = true;
+		Rig rig(implement);
+		rig.add_button();
+		check(rig.runtime.start(0), "starts");
+		check(rig.run_until([&]() { return !rig.runtime.get_reason_active(SafeReason::AddressLost); }, 5000) >= 0, "is on the bus");
+		rig.run(700);
+		check(!implement.last.operating, "a machine that was down at the start does not begin by itself");
+		auto lift_and_lower = [&](int ms) {
+			implement.lowered = false;
+			rig.run(ms);
+			implement.lowered = true;
+			rig.run(50);
+		};
+		lift_and_lower(100);
+		check(!implement.last.operating, "nor with a bouncing work switch");
+		lift_and_lower(700);
+		check(implement.last.operating && (Sections({ true, true }) == implement.last.sections), "lowering it starts the work, without a START key");
+		rig.runtime.select_section(1, false);
+		rig.run(20);
+		check(Sections({ true, false }) == implement.last.sections, "the sections and clutches can be switched");
+		implement.lowered = false;
+		rig.run(700);
+		check(Sections({ false, false }) == implement.last.sections, "lifting it switches them off");
+		implement.lowered = true;
+		rig.run(50);
+		check(Sections({ true, false }) == implement.last.sections, "and lowering on again");
+
+		rig.set_button(true);
+		check(rig.run_until([&]() { return !implement.last.operating; }, 2000) >= 0, "the stop button stops it");
+		check(Sections({ false, false }) == implement.last.sections, "with all sections off");
+		lift_and_lower(700);
+		check(!implement.last.operating, "lowering does not start it while the button is pressed");
+		rig.set_button(false);
+		rig.run(700);
+		check(!rig.runtime.get_reason_active(SafeReason::StopAll) && !implement.last.operating, "nor does releasing the button");
+		lift_and_lower(700);
+		check(implement.last.operating, "but the next lowering does");
+	}
+
 	std::vector<std::uint8_t> packet(std::uint8_t number, std::uint8_t byte5, std::uint8_t byte6, std::uint8_t byte11, std::uint8_t byte12)
 	{
 		std::vector<std::uint8_t> data = { 0x80, 0x81, 0x7F, number, 8, byte5, byte6, 0, 0, 0, 0, byte11, byte12, 0 };
@@ -1197,6 +1246,7 @@ int main(int argc, char **argv)
 		{ "languages", test_languages },
 		{ "auxiliary", test_auxiliary },
 		{ "documentation", test_documentation },
+		{ "ground_drive", test_ground_drive },
 		{ "agopengps", test_agopengps },
 		{ "description", test_description },
 	};

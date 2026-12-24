@@ -145,8 +145,12 @@ namespace agiso
 		std::uint8_t rateChannels = 0; ///< Rates the TC can set from a prescription map (TC-GEO). 0: none
 		/// The types of the auxiliary functions (joystick) in the object pool. Empty: no AUX-N
 		std::vector<AuxType> auxFunctions;
-		/// The ECU moves nothing, it only reports what a machine with a ground drive or a mechanical drive does. Then
-		/// nobody has to switch it on: Inputs::sections follows the work switch and Inputs::operating is always off.
+		/// The ground wheel drives the machine, there is no motor. The ECU can switch clutches and sections. Lowering the machine
+		/// switches Inputs::operating on, so there is no START key. After a reason for the safe state the operator has to lift
+		/// and lower it again. Needs Geometry::workSwitch.
+		bool groundDrive = false;
+		/// The ECU has no outputs at all, it only reports what the machine does. Inputs::sections follows the work switch, also
+		/// in the safe state, and Inputs::operating is always off. With clutches or section valves use groundDrive.
 		bool documentationOnly = false;
 		/// Without a speed message from the tractor the machine goes to the safe state. Leave it off only if
 		/// the machine is safe without the tractor (ISO 11783-9, 4.7).
@@ -222,7 +226,7 @@ namespace agiso
 	{
 		float elapsed_s = 0; ///< Since the previous tick()
 		/// The permission to move anything while working. It is off after start(), goes off with every SafeReason, and
-		/// comes back only by ImplementRuntime::request_operation().
+		/// comes back only by ImplementRuntime::request_operation(), or by lowering with Capabilities::groundDrive.
 		bool operating = false;
 		/// The permission to move something on a standing machine: calibration, test run, filling...
 		/// Never on together with operating. See ImplementRuntime::begin_service()

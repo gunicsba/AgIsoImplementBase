@@ -214,6 +214,7 @@ namespace agiso
 		float currentSpeed_kmh = 0;
 		SectionSource sectionSource = SectionSource::Operator;
 		Service serviceMode = Service::WhileHeld;
+		std::optional<std::uint32_t> lifted_ms; ///< since when the machine is lifted
 		bool service = false;
 		bool screenShown = false;
 		bool operating = false;

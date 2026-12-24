@@ -33,6 +33,7 @@ namespace agiso
 		constexpr std::uint32_t DISTANCE_MODULUS = 0xFB000000; // ISO 11783-7: goes on from 0 after 4 211 081 215 mm
 		constexpr double MAX_DISTANCE_STEP_M = 50.0; // more than this at once is a restarted counter, not a distance
 		constexpr std::uint32_t SERVICE_HOLD_MS = 300; // ISO 11783-6, H.2 and J.7.9: a held key counts as released after it
+		constexpr std::uint32_t MIN_LIFTED_MS = 500; // shorter is a bouncing or broken work switch, not the operator
 		constexpr float SERVICE_MAX_SPEED_KMH = 0.5f; // a standing machine can still report a little
 		constexpr std::uint32_t AUX_REPEAT_MS = 1500; // the state comes once per second, ISO 11783-6, J.7.9
 		constexpr std::uint16_t MAX_AUX_ACTIVATIONS = 20; // more at once is a restarted counter
@@ -209,6 +210,11 @@ namespace agiso
 			}
 		}
 		require(capabilities.auxFunctions.empty() || capabilities.virtualTerminal, "Capabilities::virtualTerminal, because of auxFunctions");
+		if (capabilities.groundDrive)
+		{
+			require(implement.geometry().workSwitch, "Geometry::workSwitch, because of Capabilities::groundDrive");
+			require((0 == capabilities.rateChannels) && !capabilities.documentationOnly, "no rates and no documentationOnly with Capabilities::groundDrive");
+		}
 		if (capabilities.documentationOnly)
 		{
 			require(!implement.geometry().sectionControl && (0 == capabilities.rateChannels), "no section control and no rates with Capabilities::documentationOnly");
@@ -269,6 +275,7 @@ namespace agiso
 			set_geometry(implement.geometry());
 			operating = false;
 			service = false;
+			lifted_ms.reset();
 			screenShown = false;
 			currentSpeed_kmh = 0;
 			machineSelectedDistance.last.reset();
@@ -733,6 +740,19 @@ namespace agiso
 		// 4. The machine
 		in.vtConnected = vtConnected;
 		in.screenShown = screenShown;
+		in.inWorkPosition = !geometry.workSwitch || implement.read_work_switch();
+		if (!in.inWorkPosition)
+		{
+			lifted_ms = lifted_ms.value_or(now_ms);
+		}
+		else if (lifted_ms.has_value())
+		{
+			if (capabilities.groundDrive && (now_ms - lifted_ms.value() >= MIN_LIFTED_MS))
+			{
+				request_operation(true); // the operator lowered it. Refused while there is a reason for the safe state
+			}
+			lifted_ms.reset();
+		}
 		in.operating = operating;
 		in.service = service;
 		decide_sections(in);
@@ -758,7 +778,6 @@ namespace agiso
 			}
 			sectionSource = SectionSource::Operator;
 		}
-		in.inWorkPosition = !geometry.workSwitch || implement.read_work_switch();
 		in.sectionSource = sectionSource;
 
 		const std::vector<bool> before = workingSections;
